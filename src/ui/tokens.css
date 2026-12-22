@@ -1,0 +1,188 @@
+/* ==========================================================================
+   Suburban Dusk — design tokens + shared UI primitives
+   --------------------------------------------------------------------------
+   One source of truth for palette, type, spacing and touch targets across the
+   HTML/CSS overlay (#ui-root): main menu, settings, raid HUD.
+
+   Breakpoints
+     - Desktop base:    > 900px wide and > 520px tall (full-size HUD padding)
+     - Phone landscape: max-height: 520px  (compact type, HUD lifted clear of
+                         the bottom-left / bottom-right thumbstick zones)
+     - Coarse pointer:  pointer: coarse    (forces 48px+ touch targets)
+   ========================================================================== */
+
+:root {
+    /* Core palette — locked to the Suburban Dusk direction */
+    --bg-void: #0b0d10;
+    --panel: rgba(16, 19, 24, 0.90);
+    --panel-solid: #12161b;
+    --panel-elev: #1a2028;
+    --panel-deep: #0b0e12;
+    --border: rgba(212, 185, 130, 0.22);
+    --border-strong: rgba(212, 185, 130, 0.45);
+
+    --amber: #e2a447;
+    --amber-strong: #ffc266;
+    --olive: #6f8f5c;
+    --olive-bright: #90bd73;
+    --danger: #d94b4b;
+    --blood: #9e2234;
+
+    --text: #e6e2d8;
+    --muted: #8b929a;
+    --stamina: #4f94c4;
+    --sound: #f0b454;
+
+    /* Type */
+    --font-display: 'Barlow Condensed', 'Arial Narrow', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Consolas, monospace;
+
+    /* Shape + elevation */
+    --radius: 4px;
+    --radius-sm: 2px;
+    --shadow-panel: 0 8px 24px rgba(0, 0, 0, 0.45);
+    --shadow-ink: 0 1px 2px rgba(0, 0, 0, 0.8);
+
+    /* Touch targets: 44px minimum everywhere, 48px on coarse pointers */
+    --touch-min: 44px;
+
+    /* Safe areas (iPhone notch / home bar) */
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-right: env(safe-area-inset-right, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --safe-left: env(safe-area-inset-left, 0px);
+
+    /* Layout rhythm */
+    --hud-inset: 12px;
+    --hud-gap: 12px;
+
+    /* Stacking (canvas < touch sticks 900 < HUD/menu 950 < rotate hint 2000) */
+    --z-hud: 950;
+    --z-menu: 1500;
+}
+
+@media (max-height: 520px) {
+    :root {
+        --hud-inset: 8px;
+        --hud-gap: 8px;
+    }
+}
+
+@media (pointer: coarse) {
+    :root {
+        --touch-min: 48px;
+    }
+}
+
+/* -------------------------------------------------------------------------
+   Overlay root — never intercepts touches outside interactive children
+   ------------------------------------------------------------------------- */
+#ui-root,
+#ui-root * {
+    box-sizing: border-box;
+}
+
+#ui-root {
+    font-family: var(--font-display);
+    color: var(--text);
+    -webkit-tap-highlight-color: transparent;
+}
+
+#ui-root button,
+#ui-root input {
+    font-family: inherit;
+    color: inherit;
+}
+
+/* Shared translucent card */
+.ui-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    box-shadow: var(--shadow-panel);
+}
+
+/* Shared button — always >= 44px tall, uppercase condensed label */
+.ui-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    min-height: var(--touch-min);
+    min-width: var(--touch-min);
+    padding: 0 18px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border-strong);
+    background: var(--panel-elev);
+    color: var(--text);
+    font-family: var(--font-display);
+    font-weight: 600;
+    font-size: 16px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    line-height: 1;
+    cursor: pointer;
+    pointer-events: auto;
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-user-select: none;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, transform 80ms ease;
+}
+
+.ui-btn:hover,
+.ui-btn:focus-visible {
+    border-color: var(--amber);
+    color: var(--amber-strong);
+    outline: none;
+}
+
+.ui-btn:active {
+    transform: scale(0.98);
+}
+
+.ui-btn:disabled,
+.ui-btn[aria-disabled="true"] {
+    opacity: 0.42;
+    cursor: default;
+    pointer-events: none;
+}
+
+.ui-btn--primary {
+    background: rgba(226, 164, 71, 0.16);
+    border-color: var(--amber);
+    color: var(--amber-strong);
+}
+
+.ui-btn--primary:hover,
+.ui-btn--primary:focus-visible {
+    background: rgba(226, 164, 71, 0.28);
+    color: #fff3d9;
+}
+
+.ui-btn--danger {
+    background: rgba(158, 34, 52, 0.45);
+    border-color: rgba(217, 75, 75, 0.8);
+    color: #ffd9d9;
+}
+
+.ui-btn--danger:hover,
+.ui-btn--danger:focus-visible {
+    background: rgba(217, 75, 75, 0.6);
+    border-color: #ff8080;
+    color: #fff;
+}
+
+.ui-btn--ghost {
+    background: rgba(255, 255, 255, 0.03);
+    border-color: var(--border);
+    color: var(--muted);
+}
+
+.ui-btn--ghost:hover,
+.ui-btn--ghost:focus-visible {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text);
+    border-color: var(--border-strong);
+}
