@@ -1,4 +1,5 @@
 import './hideoutRadio.css';
+import { createInventoryOverlay } from './inventoryOverlay.js';
 import { CONFIG, LIMB_MAX_HP, LIMB_DISPLAY_NAMES, getDefaultLimbHp } from '../config.js';
 import {
     ensureGridItems,
@@ -1386,6 +1387,7 @@ export function createHideoutRadio(opts = {}) {
     let _toastTimer = null;
     let _jobsSig = '';
     let _lastTick = 0;
+    let invOverlay = null;
 
     // ---------- toast ----------
     function toast(message, kind = 'info') {
@@ -1944,16 +1946,41 @@ export function createHideoutRadio(opts = {}) {
 
     function bodyHtml(state) {
         switch (activeTab) {
-            case 'gear': return gearHtml(state);
-            case 'pack': return packHtml(state);
-            case 'stash': return stashHtml(state);
+            // GEAR | PACK | STASH are rendered by the shared touch-first inventory
+            // overlay (src/ui/inventoryOverlay.js) inside this host.
+            case 'gear':
+            case 'pack':
+            case 'stash':
+                return `<div class="hr-inventory-host" data-ref="inventoryHost" data-tab="${activeTab}"></div>`;
             case 'map': return mapHtml(state);
             case 'radio':
             default: return radioHtml(state);
         }
     }
 
+    function mountInventoryOverlay() {
+        const host = bodyEl.querySelector('[data-ref="inventoryHost"]');
+        if (!host) return;
+        invOverlay = createInventoryOverlay({
+            embedded: true,
+            mode: 'hideout',
+            mountEl: host,
+            initialTab: activeTab,
+            getActiveTab: () => activeTab,
+            getState: () => getState(),
+            onSave: () => {
+                if (typeof opts.onSave === 'function') opts.onSave();
+                renderTopState(getState());
+            },
+            onSound: sound,
+        });
+    }
+
     function renderBody() {
+        if (invOverlay) {
+            invOverlay.destroy();
+            invOverlay = null;
+        }
         const state = getState();
         const scrolls = {};
         el.querySelectorAll('[data-scroll]').forEach((n) => { scrolls[n.dataset.scroll] = n.scrollTop; });
@@ -1963,6 +1990,7 @@ export function createHideoutRadio(opts = {}) {
             if (v != null) n.scrollTop = v;
         });
         _jobsSig = jobSignature(state.stats, Date.now());
+        if (activeTab === 'gear' || activeTab === 'pack' || activeTab === 'stash') mountInventoryOverlay();
     }
 
     // ---------- TRADER SHEET ----------
@@ -2360,6 +2388,10 @@ export function createHideoutRadio(opts = {}) {
             el.removeEventListener('click', onClick);
             el.removeEventListener('input', onInput);
             window.removeEventListener('keydown', onKeyDown);
+            if (invOverlay) {
+                invOverlay.destroy();
+                invOverlay = null;
+            }
             if (_toastTimer) clearTimeout(_toastTimer);
             _toastTimer = null;
             el.remove();

@@ -110,7 +110,7 @@ import {
   ensureLimbVisStats,
   cureInfectionOnStats,
 } from './medical.js';
-import { renderInventoryPanel as renderSharedInventoryPanel } from './invUi.js';
+import { createInventoryOverlay } from './ui/inventoryOverlay.js';
 import {
   createRaidInvCtx,
   createHideoutInvCtx,
@@ -3419,14 +3419,9 @@ class HideoutScene extends Phaser.Scene {
         if (this._rerenderCharacterTab) this.time.delayedCall(0, () => { if (this._rerenderCharacterTab) this._rerenderCharacterTab(); });
     }
 
-    /** Shared InvUI panel + CHARACTER stash layer (no GameScene.prototype piggyback). */
+    /** Legacy hook: GEAR | PACK | STASH are now owned by the shared HTML/CSS inventory overlay. */
     renderInventoryPanel() {
-        const ctx = this._invCtx || createHideoutInvCtx(this);
-        renderSharedInventoryPanel(this, ctx);
-        if (ctx.isHideout() && this.currentTab === 'character') {
-            this.renderCharacterTabStash();
-            this.updateResourceText();
-        }
+        if (this.radioDesk && typeof this.radioDesk.refresh === 'function') this.radioDesk.refresh();
     }
     
     showTab(tabId) {
@@ -8101,7 +8096,6 @@ class GameScene extends Phaser.Scene {
             this.playerStats.backpack.gridW = 6;
             this.playerStats.backpack.gridH = 9;
             this.createInventoryUI();
-            this.renderInventoryPanel();
             const FOOTER_DEPTH = 500;
             const footerY = 565;
             const goToHideout = (tab) => {
@@ -8120,6 +8114,18 @@ class GameScene extends Phaser.Scene {
                 }
                 this.scene.start('HideoutScene', { stats: this.playerStats, tab: tab || 'facilities' });
             };
+            this.invOverlay = createInventoryOverlay({
+                mode: 'hideout',
+                getState: () => ({ stats: this.playerStats, persistent: this.hideoutPersistent || this.persistent || {} }),
+                onSave: () => {
+                    if (this.playerStats) localStorage.setItem(CONFIG.SAVE_KEY, JSON.stringify(this.playerStats));
+                },
+                onClose: () => goToHideout('gear'),
+                onSound: (kind) => {
+                    sfx.resume();
+                    if (kind === 'error') sfx.error(); else sfx.click();
+                },
+            });
             this.add.rectangle(400, 520, 760, 2, 0x444444).setDepth(FOOTER_DEPTH);
             const menuBtn = this.add.rectangle(80, footerY, 130, 40, 0x444444).setInteractive().setDepth(FOOTER_DEPTH);
             this.add.text(80, footerY, 'MAIN MENU', { fontSize: '13px', fill: '#fff' }).setOrigin(0.5).setDepth(FOOTER_DEPTH + 1);
@@ -9024,6 +9030,10 @@ class GameScene extends Phaser.Scene {
     
     shutdown() {
         if (window.setupMagPickupTest) delete window.setupMagPickupTest;
+        if (this.invOverlay) {
+            this.invOverlay.destroy();
+            this.invOverlay = null;
+        }
         if (this.raidHud) {
             this.raidHud.destroy();
             this.raidHud = null;
@@ -9899,13 +9909,17 @@ class GameScene extends Phaser.Scene {
         this.invContent = [];
         this.invListeners = null;
         this.invDragging = null;
+        if (this.invOverlay) {
+            this.invOverlay.destroy();
+            this.invOverlay = null;
+        }
         if (this.invBodyView !== 'gear') this.invBodyView = 'gear';
         createRaidInvCtx(this);
     }
 
     renderInventoryPanel() {
-        const ctx = this._invCtx || ensureInvCtx(this);
-        withUiLayer(this, () => renderSharedInventoryPanel(this, ctx));
+        // Phaser canvas inventory UI is retired; refresh the HTML/CSS overlay if open.
+        if (this.invOverlay) this.invOverlay.refresh();
     }
 
     /** Show "Are you sure?" dialog for deleting a dragged item. onConfirm: () => void to perform delete; rerender: () => void after close. */
@@ -10255,6 +10269,58 @@ class GameScene extends Phaser.Scene {
         this.renderInventoryPanel();
     }
 
+    /** Open the touch-first HTML/CSS inventory overlay for the active raid. */
+    openInventoryOverlay() {
+        if (this.invOverlay) {
+            this.invOverlay.refresh();
+            return;
+        }
+        this.invOverlay = createInventoryOverlay({
+            mode: 'raid',
+            getState: () => ({ stats: this.playerStats, persistent: this.persistent || {} }),
+            onSave: () => {
+                if (this.playerStats) localStorage.setItem(CONFIG.SAVE_KEY, JSON.stringify(this.playerStats));
+                if (typeof this.recalcWeaponModEffectsFromSlots === 'function') this.recalcWeaponModEffectsFromSlots();
+            },
+            onDrop: (payload) => this.dropItemFromOverlay(payload),
+            onClose: () => this.toggleInventory(),
+            onSound: (kind) => {
+                sfx.resume();
+                switch (kind) {
+                    case 'error': sfx.error(); break;
+                    case 'open': sfx.menuOpen(); break;
+                    case 'close': sfx.menuClose(); break;
+                    default: sfx.click(); break;
+                }
+            },
+        });
+    }
+
+    closeInventoryOverlay() {
+        if (this.invOverlay) {
+            this.invOverlay.destroy();
+            this.invOverlay = null;
+        }
+        this.closeInventoryPanel();
+    }
+
+    /** Spawn a ground pickup for an item dropped from the HTML inventory overlay. */
+    dropItemFromOverlay(payload) {
+        if (!payload || !payload.itemId) return;
+        if (!this.textures.exists('pickup_item')) {
+            const g = this.make.graphics({ x: 0, y: 0, add: false });
+            g.fillStyle(0x4488ff, 1);
+            g.fillRect(0, 0, 20, 20);
+            g.generateTexture('pickup_item', 20, 20);
+        }
+        const px = this.player ? this.player.x : 400;
+        const py = this.player ? this.player.y : 300;
+        const spr = this.add.image(px, py - 20, 'pickup_item').setDepth(5);
+        if (this.pickups) this.pickups.add(spr);
+        spr.setData('type', payload);
+        sfx.loot();
+    }
+
     toggleInventory() {
         this.isInventoryOpen = !this.isInventoryOpen;
         if (this.isInventoryOpen) {
@@ -10263,10 +10329,10 @@ class GameScene extends Phaser.Scene {
             this.isPaused = true;
             this.cameras.main.setScroll(0, 0);
             createRaidInvCtx(this);
-            this.renderInventoryPanel();
             this._setHudVisible(false);
+            this.openInventoryOverlay();
         } else {
-            this.closeInventoryPanel();
+            this.closeInventoryOverlay();
             sfx.menuClose();
             this.physics.resume();
             this.isPaused = false;
