@@ -154,6 +154,8 @@ export class SuburbsScene extends Phaser.Scene {
         /* ---------- render layers ---------- */
         this.worldGfx = this.add.graphics().setDepth(0);
         this.overworldRT = null;
+        this._interiorRTCache = new Map();
+        this._activeInteriorRT = null;
         this.labelLayer = this.add.container(0, 0).setDepth(3);
         this.overlayGfx = this.add.graphics().setDepth(10);
         this.fxGfx = this.add.graphics().setDepth(11);
@@ -210,6 +212,13 @@ export class SuburbsScene extends Phaser.Scene {
         if (this.overworldRT) {
             this.overworldRT.destroy();
             this.overworldRT = null;
+        }
+        if (this._interiorRTCache) {
+            for (const rt of this._interiorRTCache.values()) {
+                try { rt.destroy(); } catch (e) { /* ignore */ }
+            }
+            this._interiorRTCache.clear();
+            this._activeInteriorRT = null;
         }
     }
 
@@ -536,6 +545,10 @@ export class SuburbsScene extends Phaser.Scene {
      * --------------------------------------------------------------------- */
 
     _renderOverworld() {
+        if (this._activeInteriorRT) {
+            this._activeInteriorRT.setVisible(false);
+            this._activeInteriorRT = null;
+        }
         const g = this.worldGfx;
         g.clear();
         this.fxGfx.clear();
@@ -965,8 +978,11 @@ export class SuburbsScene extends Phaser.Scene {
 
     _renderInterior() {
         if (this.overworldRT) this.overworldRT.setVisible(false);
+        if (this._activeInteriorRT) {
+            this._activeInteriorRT.setVisible(false);
+            this._activeInteriorRT = null;
+        }
         const g = this.worldGfx;
-        g.setVisible(true);
         g.clear();
         this.fxGfx.clear();
         this.visionGfx.clear();
@@ -977,32 +993,11 @@ export class SuburbsScene extends Phaser.Scene {
         const geom = this.geom;
         const W = geom.widthPx;
         const H = geom.heightPx;
+        const rtKey = `${this.house ? this.house.id : 'h'}:${this.floorNumber}`;
+        const cachedRT = this._interiorRTCache.get(rtKey);
 
-        // Exterior void
-        g.fillStyle(PAL.interiorVoid, 1);
-        g.fillRect(-600, -600, W + 1200, H + 1200);
-
-        // ---- room floor tints + subtle nameplates
+        // Room nameplates + portal labels (lightweight, always refreshed per floor)
         for (const room of geom.rooms) {
-            const tint = ROOM_TINTS[room.type] != null ? ROOM_TINTS[room.type] : 0x40444f;
-            for (const [px, py, pw, ph] of room.partsPx) {
-                g.fillStyle(tint, 1);
-                g.fillRect(px, py, pw, ph);
-                // Subtle edge shade so rooms read as separate spaces.
-                g.lineStyle(1, 0x000000, 0.28);
-                g.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
-                // Wood plank / tile seams for the major floor materials
-                if (room.type === 'kitchen' || room.type === 'bathroom' || room.type === 'nook' || room.type === 'utility') {
-                    g.lineStyle(1, 0xffffff, 0.045);
-                    for (let x = px + geom.scale; x < px + pw; x += geom.scale) g.lineBetween(x, py, x, py + ph);
-                    for (let y = py + geom.scale; y < py + ph; y += geom.scale) g.lineBetween(px, y, px + pw, y);
-                } else if (room.type === 'living' || room.type === 'dining' || room.type === 'foyer' || room.type === 'hall' || room.type === 'bedroom') {
-                    g.lineStyle(1, 0x000000, 0.09);
-                    for (let y = py + geom.scale * 1.5; y < py + ph; y += geom.scale * 1.5) g.lineBetween(px, y, px + pw, y);
-                }
-            }
-
-            // Room nameplate — centered in the largest part.
             let bestPart = room.partsPx[0];
             let bestArea = 0;
             for (const part of room.partsPx) {
@@ -1029,91 +1024,136 @@ export class SuburbsScene extends Phaser.Scene {
                 });
             }
         }
-
-        // ---- door thresholds (cut gaps already carved in walls)
-        for (const o of geom.openings) {
-            if (o.group === 'exterior') continue; // drawn with the portal slab below
-            const half = o.spanPx / 2;
-            g.lineStyle(2, 0xd7b27a, 0.4);
-            if (o.orient === 'h') {
-                g.lineBetween(o.cx - half, o.cy, o.cx + half, o.cy);
-            } else {
-                g.lineBetween(o.cx, o.cy - half, o.cx, o.cy + half);
-            }
-        }
-
-        // ---- walls: dark body pass, then a crisp light top edge
-        const wallPx = Math.max(6, Math.round(WALL_THICKNESS_FT * geom.scale * 2));
-        g.lineStyle(wallPx + 4, 0x0e1420, 1);
-        for (const s of geom.wallSegments) g.lineBetween(s.x1, s.y1, s.x2, s.y2);
-        g.lineStyle(Math.max(3, wallPx - 3), 0x99a2b6, 1);
-        for (const s of geom.wallSegments) g.lineBetween(s.x1, s.y1, s.x2, s.y2);
-        // wall end caps
-        g.fillStyle(0x0e1420, 1);
-        for (const s of geom.wallSegments) {
-            g.fillCircle(s.x1, s.y1, (wallPx + 4) / 2);
-            g.fillCircle(s.x2, s.y2, (wallPx + 4) / 2);
-        }
-        g.fillStyle(0x99a2b6, 1);
-        for (const s of geom.wallSegments) {
-            g.fillCircle(s.x1, s.y1, (wallPx - 3) / 2);
-            g.fillCircle(s.x2, s.y2, (wallPx - 3) / 2);
-        }
-
-        // ---- portals: exterior doors + stairwells
         for (const p of geom.portals) {
             const sx = p.standPx.x;
             const sy = p.standPx.y;
             if (p.kind === 'stairs') {
-                // Stair treads block + amber marker
                 const dirUp = p.direction === 'up';
-                g.fillStyle(0x2a2219, 0.9);
-                g.fillRect(sx - 26, sy - 28, 52, 56);
-                g.lineStyle(2, 0xd7b27a, 0.85);
-                for (let i = 0; i < 4; i++) {
-                    const yy = sy - 20 + i * 13;
-                    g.lineBetween(sx - 20, yy, sx + 20, yy);
-                }
-                g.lineStyle(3, PAL.amber, 1);
-                g.strokeRect(sx - 26, sy - 28, 52, 56);
-                // Direction arrow
-                const arrowY = dirUp ? sy - 42 : sy + 42;
-                g.fillStyle(PAL.amberHot, 1);
-                if (dirUp) {
-                    g.fillTriangle(sx - 9, arrowY + 8, sx + 9, arrowY + 8, sx, arrowY - 6);
-                } else {
-                    g.fillTriangle(sx - 9, arrowY - 8, sx + 9, arrowY - 8, sx, arrowY + 6);
-                }
                 this._addLabel(sx, sy + (dirUp ? 42 : 58), dirUp ? 'STAIRS UP ▲' : 'STAIRS DOWN ▼', {
                     size: 10,
                     color: '#ffb347',
                     alpha: 0.95,
                     bold: true,
                 });
-                continue;
+            } else {
+                const label = `${(p.label || 'Exit').toUpperCase()} · EXIT`;
+                this._addLabel(sx, sy - 16, label, {
+                    size: 10,
+                    color: '#ffb347',
+                    alpha: 0.95,
+                    bold: true,
+                });
+            }
+        }
+
+        // Bake static interior floor tiles, walls, doorways & stair treads ONCE per house floor
+        // into a cached RenderTexture so interiors run at 60-90 FPS on mobile WebGL (2 triangles/frame).
+        if (cachedRT) {
+            cachedRT.setVisible(true);
+            this._activeInteriorRT = cachedRT;
+            g.setVisible(false);
+        } else {
+            g.setVisible(true);
+            // Exterior void
+            g.fillStyle(PAL.interiorVoid, 1);
+            g.fillRect(0, 0, W, H);
+
+            // ---- room floor tints
+            for (const room of geom.rooms) {
+                const tint = ROOM_TINTS[room.type] != null ? ROOM_TINTS[room.type] : 0x40444f;
+                for (const [px, py, pw, ph] of room.partsPx) {
+                    g.fillStyle(tint, 1);
+                    g.fillRect(px, py, pw, ph);
+                    g.lineStyle(1, 0x000000, 0.28);
+                    g.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
+                    if (room.type === 'kitchen' || room.type === 'bathroom' || room.type === 'nook' || room.type === 'utility') {
+                        g.lineStyle(1, 0xffffff, 0.045);
+                        for (let x = px + geom.scale; x < px + pw; x += geom.scale) g.lineBetween(x, py, x, py + ph);
+                        for (let y = py + geom.scale; y < py + ph; y += geom.scale) g.lineBetween(px, y, px + pw, y);
+                    } else if (room.type === 'living' || room.type === 'dining' || room.type === 'foyer' || room.type === 'hall' || room.type === 'bedroom') {
+                        g.lineStyle(1, 0x000000, 0.09);
+                        for (let y = py + geom.scale * 1.5; y < py + ph; y += geom.scale * 1.5) g.lineBetween(px, y, px + pw, y);
+                    }
+                }
             }
 
-            // Exterior exit door: amber slab along the opening span.
-            const open = geom.openings.find((o) => o.id === p.id);
-            if (open) {
-                const half = open.spanPx / 2;
-                g.lineStyle(Math.min(12, open.spanPx * 0.7), PAL.amber, 0.95);
-                if (open.orient === 'h') g.lineBetween(open.cx - half, open.cy, open.cx + half, open.cy);
-                else g.lineBetween(open.cx, open.cy - half, open.cx, open.cy + half);
-            } else {
-                g.fillStyle(PAL.amber, 1);
-                g.fillCircle(p.px.x, p.px.y, 8);
+            // ---- door thresholds (cut gaps already carved in walls)
+            for (const o of geom.openings) {
+                if (o.group === 'exterior') continue;
+                const half = o.spanPx / 2;
+                g.lineStyle(2, 0xd7b27a, 0.4);
+                if (o.orient === 'h') {
+                    g.lineBetween(o.cx - half, o.cy, o.cx + half, o.cy);
+                } else {
+                    g.lineBetween(o.cx, o.cy - half, o.cx, o.cy + half);
+                }
             }
-            const label = `${(p.label || 'Exit').toUpperCase()} · EXIT`;
-            this._addLabel(sx, sy - 16, label, {
-                size: 10,
-                color: '#ffb347',
-                alpha: 0.95,
-                bold: true,
-            });
-            // Standing ring so Joe can find the USE spot
-            g.lineStyle(2, PAL.amber, 0.7);
-            g.strokeCircle(sx, sy, 18);
+
+            // ---- walls: dark body pass, then a crisp light top edge
+            const wallPx = Math.max(6, Math.round(WALL_THICKNESS_FT * geom.scale * 2));
+            g.lineStyle(wallPx + 4, 0x0e1420, 1);
+            for (const s of geom.wallSegments) g.lineBetween(s.x1, s.y1, s.x2, s.y2);
+            g.lineStyle(Math.max(3, wallPx - 3), 0x99a2b6, 1);
+            for (const s of geom.wallSegments) g.lineBetween(s.x1, s.y1, s.x2, s.y2);
+            g.fillStyle(0x0e1420, 1);
+            for (const s of geom.wallSegments) {
+                g.fillCircle(s.x1, s.y1, (wallPx + 4) / 2);
+                g.fillCircle(s.x2, s.y2, (wallPx + 4) / 2);
+            }
+            g.fillStyle(0x99a2b6, 1);
+            for (const s of geom.wallSegments) {
+                g.fillCircle(s.x1, s.y1, (wallPx - 3) / 2);
+                g.fillCircle(s.x2, s.y2, (wallPx - 3) / 2);
+            }
+
+            // ---- portals: exterior doors + stairwells
+            for (const p of geom.portals) {
+                const sx = p.standPx.x;
+                const sy = p.standPx.y;
+                if (p.kind === 'stairs') {
+                    const dirUp = p.direction === 'up';
+                    g.fillStyle(0x2a2219, 0.9);
+                    g.fillRect(sx - 26, sy - 28, 52, 56);
+                    g.lineStyle(2, 0xd7b27a, 0.85);
+                    for (let i = 0; i < 4; i++) {
+                        const yy = sy - 20 + i * 13;
+                        g.lineBetween(sx - 20, yy, sx + 20, yy);
+                    }
+                    g.lineStyle(3, PAL.amber, 1);
+                    g.strokeRect(sx - 26, sy - 28, 52, 56);
+                    const arrowY = dirUp ? sy - 42 : sy + 42;
+                    g.fillStyle(PAL.amberHot, 1);
+                    if (dirUp) {
+                        g.fillTriangle(sx - 9, arrowY + 8, sx + 9, arrowY + 8, sx, arrowY - 6);
+                    } else {
+                        g.fillTriangle(sx - 9, arrowY - 8, sx + 9, arrowY - 8, sx, arrowY + 6);
+                    }
+                    continue;
+                }
+
+                const open = geom.openings.find((o) => o.id === p.id);
+                if (open) {
+                    const half = open.spanPx / 2;
+                    g.lineStyle(Math.min(12, open.spanPx * 0.7), PAL.amber, 0.95);
+                    if (open.orient === 'h') g.lineBetween(open.cx - half, open.cy, open.cx + half, open.cy);
+                    else g.lineBetween(open.cx, open.cy - half, open.cx, open.cy + half);
+                } else {
+                    g.fillStyle(PAL.amber, 1);
+                    g.fillCircle(p.px.x, p.px.y, 8);
+                }
+                g.lineStyle(2, PAL.amber, 0.7);
+                g.strokeCircle(sx, sy, 18);
+            }
+
+            if (this.add && typeof this.add.renderTexture === 'function') {
+                const pad = 64;
+                const rt = this.add.renderTexture(-pad, -pad, W + pad * 2, H + pad * 2).setOrigin(0, 0).setDepth(0);
+                rt.draw(g, pad, pad);
+                this._interiorRTCache.set(rtKey, rt);
+                this._activeInteriorRT = rt;
+                g.clear();
+                g.setVisible(false);
+            }
         }
 
         // ---- dusk overlay
