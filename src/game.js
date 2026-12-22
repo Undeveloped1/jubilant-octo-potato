@@ -124,6 +124,7 @@ import {
 import { InputController } from './inputController.js';
 import { createMainMenu } from './ui/mainMenu.js';
 import { createRaidHud, formatAmmo } from './ui/raidHud.js';
+import { createHideoutRadio, mapLegacyTab } from './ui/hideoutRadio.js';
 import {
   DUSK_VISION,
   getDuskAlpha,
@@ -201,6 +202,36 @@ function ensureSuburbanDuskWorldTextures(scene) {
         draw(ctx, w, h);
         tex.refresh();
     };
+
+    // ---- Color-grade bright Kenney tiles toward muted Suburban Dusk twilight ----
+    const gradeTexture = (srcKey, dstKey, sat, mul, add) => {
+        if (scene.textures.exists(dstKey) || !scene.textures.exists(srcKey)) return;
+        const srcTex = scene.textures.get(srcKey);
+        const img = srcTex.getSourceImage ? srcTex.getSourceImage() : null;
+        if (!img || !img.width || !img.height) return;
+        const tex = scene.textures.createCanvas(dstKey, img.width, img.height);
+        const ctx = tex.getContext();
+        ctx.drawImage(img, 0, 0);
+        let imgData;
+        try { imgData = ctx.getImageData(0, 0, img.width, img.height); } catch (e) { tex.refresh(); return; }
+        const data = imgData.data;
+        for (let i = 0; i < data.length; i += 4) {
+            const r = data[i], g = data[i + 1], b = data[i + 2];
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            const nr = (lum + (r - lum) * sat) * mul[0] + add[0];
+            const ng = (lum + (g - lum) * sat) * mul[1] + add[1];
+            const nb = (lum + (b - lum) * sat) * mul[2] + add[2];
+            data[i] = Math.max(0, Math.min(255, nr));
+            data[i + 1] = Math.max(0, Math.min(255, ng));
+            data[i + 2] = Math.max(0, Math.min(255, nb));
+        }
+        ctx.putImageData(imgData, 0, 0);
+        tex.refresh();
+    };
+    ['floor_grass', 'floor_apt', 'floor_roof', 'floor_sewer', 'floor_hospital'].forEach(k => {
+        gradeTexture(k, `dusk_${k}`, 0.46, [0.84, 0.82, 0.88], [8, 6, 14]);
+    });
+    gradeTexture('wall', 'dusk_wall', 0.38, [0.78, 0.83, 0.94], [10, 12, 18]);
 
     // Soft oval ground shadow
     canvas('ground_shadow', 96, 48, (ctx) => {
@@ -755,6 +786,24 @@ function ensureSuburbanDuskWorldTextures(scene) {
         ctx.beginPath(); ctx.arc(52, 38, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
         ctx.fillStyle = '#d9e5e2';
         ctx.beginPath(); ctx.arc(52, 34, 3, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // Doorway (wood frame + panels + warm glass; tinted per door role by the scene)
+    canvas('door', 44, 64, (ctx) => {
+        ctx.strokeStyle = '#0d1016'; ctx.lineWidth = 3;
+        ctx.fillStyle = '#2a2f38';
+        _paintRoundRect(ctx, 3, 3, 38, 58, 4); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#5a3f2c';
+        _paintRoundRect(ctx, 8, 8, 28, 48, 3); ctx.fill(); ctx.stroke();
+        ctx.strokeStyle = '#2d1f16'; ctx.lineWidth = 2;
+        ctx.strokeRect(12, 13, 20, 17);
+        ctx.strokeRect(12, 34, 20, 17);
+        ctx.fillStyle = '#e2b26a';
+        _paintRoundRect(ctx, 14, 15, 16, 8, 2); ctx.fill();
+        ctx.fillStyle = '#f0cf92';
+        ctx.beginPath(); ctx.arc(32, 34, 2.2, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = 'rgba(255,196,110,0.16)';
+        ctx.fillRect(20, 56, 24, 6);
     });
 
     // Sewer grate
@@ -2172,7 +2221,7 @@ class Enemy extends Phaser.Physics.Arcade.Sprite {
         };
         const [sw, sh] = shadowSizes[type] || [40, 18];
         this.groundShadow = scene.add.image(x, y + 4, 'ground_shadow')
-            .setDepth(GROUND_SHADOW_DEPTH).setAlpha(0.5).setDisplaySize(sw, sh);
+            .setDepth(GROUND_SHADOW_DEPTH).setAlpha(0.6).setDisplaySize(sw, sh);
         this.on('destroy', () => {
             if (this.groundShadow && this.groundShadow.scene) this.groundShadow.destroy();
             this.groundShadow = null;
@@ -3191,34 +3240,63 @@ class HideoutScene extends Phaser.Scene {
             savePersistent(this.persistent);
         }
 
-        // Initialize tab content array for cleanup
+        // ── Suburban Dusk: the HTML/CSS Radio Desk owns the whole hideout screen ──
+        // Legacy Phaser chrome (header/tabs/footer), Trader modal, Facilities
+        // cards and Mission Map are no longer drawn; their methods remain below
+        // as dead reference until the old panels are deleted outright.
         this.tabContent = [];
-        this.currentTab = (data && data.tab) || 'character';  // default = loadout (inventory + stash)
-        this.hideoutInvBodyView = 'gear';  // for CHARACTER tab body section
-        
-        // Render persistent UI elements
-        this.renderBackground();
-        this.renderHeader();
-        this.renderTabs();
-        this.renderFooter();
-        
-        // Show default or requested tab. CHARACTER = draw inventory panel in-place with opaque backdrop + stash section.
-        if (this.currentTab === 'character') {
-            this._invStats = this.stats;
-            this._invContent = [];
-            this._invBodyView = 'gear';
-            createHideoutInvCtx(this);
-            this.invGhostRect = null;
-            this.invListeners = null;
-            this.invDragging = null;
-            const backdrop = this.add.rectangle(400, 300, 800, 600, 0x0d0d0d, 1).setDepth(290);
-            this._invContent.push(backdrop);
-            this.renderInventoryPanel();
-        } else {
-            this.showTab(this.currentTab);
+        this.currentTab = (data && data.tab) || 'facilities';
+        this.add.rectangle(400, 300, 800, 600, 0x0b0d10);
+
+        this.radioDesk = createHideoutRadio({
+            initialTab: mapLegacyTab(this.currentTab),
+            getState: () => ({ stats: this.stats, persistent: this.persistent }),
+            onSave: () => {
+                savePersistent(this.persistent);
+                localStorage.setItem(CONFIG.SAVE_KEY, JSON.stringify(this.stats));
+            },
+            onDeploy: (level) => {
+                this.cameras.main.fade(500, 0, 0, 0);
+                this.time.delayedCall(500, () => {
+                    this.scene.start('GameScene', { level, stats: this.stats });
+                });
+            },
+            onMainMenu: () => {
+                sfx.menuClose();
+                this.scene.start('MainMenuScene');
+            },
+            onSound: (kind) => {
+                sfx.resume();
+                switch (kind) {
+                    case 'purchase': sfx.purchase(); break;
+                    case 'sell': sfx.sell(); break;
+                    case 'loot': sfx.loot(); break;
+                    case 'success': sfx.success(); break;
+                    case 'open': sfx.menuOpen(); break;
+                    case 'close': sfx.menuClose(); break;
+                    case 'error': sfx.error(); break;
+                    default: sfx.click(); break;
+                }
+            },
+            getSettings: () => loadSettings(),
+            onSettingsChange: (settings) => {
+                saveSettings(settings);
+                sfx.setMasterVolume(settings.masterVolume);
+                sfx.setSfxVolume(settings.sfxVolume);
+            }
+        });
+
+        if (this.radioDesk) {
+            if (data && data.tab === 'shop') this.radioDesk.openTrader('buy');
+            if (data && data.openMissionMap) this.radioDesk.setTab('map');
+            if (data && data.openSettings) this.time.delayedCall(50, () => { if (this.radioDesk) this.radioDesk.openSettings(); });
         }
-        if (data && data.openMissionMap) this.time.delayedCall(50, () => { if (this.showMissionMap) this.showMissionMap(); });
-        if (data && data.openSettings) this.time.delayedCall(50, () => { if (this.showSettingsMenu) this.showSettingsMenu(); });
+        this.events.once('shutdown', () => {
+            if (this.radioDesk) {
+                this.radioDesk.destroy();
+                this.radioDesk = null;
+            }
+        });
     }
     
     renderBackground() {
@@ -7812,29 +7890,8 @@ class HideoutScene extends Phaser.Scene {
     }
 
     update(time, delta) {
-        const tb = this.stats.hideout.tinkerBench;
-        if (this.tinkerBenchTimerText && tb && tb.crafting) {
-            const remaining = tb.crafting.finishTime - Date.now();
-            if (remaining > 0) {
-                const seconds = Math.floor(remaining / 1000);
-                this.tinkerBenchTimerText.setText(`CRAFTING: ${Math.floor(seconds/60)}:${(seconds%60).toString().padStart(2,'0')}`);
-                if (this.tinkerBenchBtnText) this.tinkerBenchBtnText.setText("WAIT...");
-            } else {
-                this.tinkerBenchTimerText.setText("COMPLETE!");
-                if (this.tinkerBenchBtnText) this.tinkerBenchBtnText.setText("CLAIM NVG");
-                if (this.tinkerBenchClaimBtn) this.tinkerBenchClaimBtn.setInteractive();
-            }
-        }
-        const gb = this.stats.hideout.gunBench;
-        if (this.gunBenchTimerText && gb && gb.crafting) {
-            const remaining = gb.crafting.finishTime - Date.now();
-            if (remaining > 0) {
-                const seconds = Math.floor(remaining / 1000);
-                this.gunBenchTimerText.setText(`CRAFTING: ${Math.floor(seconds/60)}:${(seconds%60).toString().padStart(2,'0')}`);
-            } else {
-                this.gunBenchTimerText.setText("COMPLETE!");
-            }
-        }
+        // The Radio Desk owns all hideout timers (gun bench press, tinker NVG).
+        if (this.radioDesk) this.radioDesk.tick();
     }
 
     createArmoryCard(x, y) {
@@ -8002,7 +8059,7 @@ class GameScene extends Phaser.Scene {
         graphics.fillStyle(0xffff00, 1); graphics.fillRect(0,0,8,8); graphics.generateTexture('bullet', 8,8);
         graphics.fillStyle(0x00ff00, 1); graphics.fillCircle(6,6,6); graphics.generateTexture('acid', 12,12);
         graphics.fillStyle(0x556B2F, 1); graphics.fillCircle(8,8,8); graphics.generateTexture('grenade', 16,16);
-        graphics.fillStyle(0xFFD700, 1); graphics.fillRect(0,0,40,60); graphics.generateTexture('door', 40,60);
+        // 'door' texture is painted by ensureSuburbanDuskWorldTextures() in create()
         graphics.fillStyle(0xffffff, 1); graphics.fillRect(0,0,40,40); graphics.generateTexture('slash', 40,40);
         graphics.clear(); graphics.fillStyle(0xff0000, 1); graphics.fillRect(0,0,20,20); graphics.generateTexture('pickup_hp', 20,20);
         graphics.clear(); graphics.fillStyle(0x0088ff, 1); graphics.fillRect(0,0,20,20); graphics.generateTexture('pickup_stamina', 20,20);
@@ -8593,7 +8650,7 @@ class GameScene extends Phaser.Scene {
         this.player.setScale(PLAYER_DISPLAY_SCALE);
         this.player.setSize(28, 28).setOffset(12, 8);
         this.playerShadow = this.add.image(400, 558, 'ground_shadow')
-            .setDepth(GROUND_SHADOW_DEPTH).setAlpha(0.55).setDisplaySize(54, 24);
+            .setDepth(GROUND_SHADOW_DEPTH).setAlpha(0.62).setDisplaySize(58, 26);
         // Apply equipped skin tint
         if (this.equippedSkinTint) {
             this.player.setTint(this.equippedSkinTint);
@@ -10705,15 +10762,15 @@ class GameScene extends Phaser.Scene {
         body.refreshBody();
         this.roomWalls.push(body);
 
-        const shadow = this.add.rectangle(x + 7, y + 9, w + 6, h + 6, 0x05070d, 0.48)
+        const shadow = this.add.rectangle(x + 8, y + 10, w + 8, h + 8, 0x05070d, 0.56)
             .setDepth(WALL_DEPTH - 0.6);
-        const tiles = this.add.tileSprite(x, y, w, h, 'wall').setDepth(WALL_DEPTH);
+        const tiles = this.add.tileSprite(x, y, w, h, this.textures.exists('dusk_wall') ? 'dusk_wall' : 'wall').setDepth(WALL_DEPTH);
         if (def.tint) tiles.setTint(def.tint);
-        const topHighlight = this.add.rectangle(x, y - h / 2 + 1.5, w, 3, 0xd3dbe6, 0.5)
+        const topHighlight = this.add.rectangle(x, y - h / 2 + 2, w, 4, 0xe4eaf2, 0.66)
             .setDepth(WALL_DEPTH + 0.1);
-        const rightBevel = this.add.rectangle(x + w / 2 - 1.5, y, 3, h, 0x090c12, 0.35)
+        const rightBevel = this.add.rectangle(x + w / 2 - 1.5, y, 3, h, 0x070a10, 0.45)
             .setDepth(WALL_DEPTH + 0.1);
-        const bottomShade = this.add.rectangle(x, y + h / 2 - 2, w, 4, 0x0b0e15, 0.35)
+        const bottomShade = this.add.rectangle(x, y + h / 2 - 2, w, 4, 0x090c13, 0.45)
             .setDepth(WALL_DEPTH + 0.1);
         this.roomWallDecor.push(shadow, tiles, topHighlight, rightBevel, bottomShade);
         return body;
@@ -10844,9 +10901,12 @@ class GameScene extends Phaser.Scene {
         const chunk = roomData.chunk;
         
         // Create floor — color-graded bright Kenney tiles toward muted twilight tones
-        this.roomFloor = this.add.tileSprite(400, 300, 800, 600, chunk.floor).setDepth(0);
-        const floorTint = FLOOR_TINTS[chunk.floor];
-        if (floorTint != null) this.roomFloor.setTint(floorTint);
+        const floorKey = this.textures.exists(`dusk_${chunk.floor}`) ? `dusk_${chunk.floor}` : chunk.floor;
+        this.roomFloor = this.add.tileSprite(400, 300, 800, 600, floorKey).setDepth(0);
+        if (floorKey === chunk.floor) {
+            const floorTint = FLOOR_TINTS[chunk.floor];
+            if (floorTint != null) this.roomFloor.setTint(floorTint);
+        }
         
         // Create floor overlay if specified (for dark levels like cemetery); otherwise
         // add a subtle cool twilight grade so the floor reads cohesive with the palette.
@@ -10978,7 +11038,7 @@ class GameScene extends Phaser.Scene {
         const crate = this.crates.create(x, y, 'crate').setScale(1.12).refreshBody().setData('lootID', lootID);
         crate.setDepth(10).setVisible(true);
         const shadow = this.add.image(x, y + 8, 'ground_shadow')
-            .setDepth(GROUND_SHADOW_DEPTH).setAlpha(0.5).setDisplaySize(48, 22);
+            .setDepth(GROUND_SHADOW_DEPTH).setAlpha(0.58).setDisplaySize(50, 23);
         crate.on('destroy', () => { if (shadow && shadow.scene) shadow.destroy(); });
         return crate;
     }
@@ -11480,8 +11540,7 @@ class GameScene extends Phaser.Scene {
             if (this.minimapGraphics) this.minimapGraphics.clear();
             
             // Create isolated risk room - simple arena with walls around edges
-            this.roomFloor = this.add.tileSprite(400, 300, 800, 600, 'floor_sewer').setDepth(0);
-            this.roomFloor.setTint(0x9a8478);
+            this.roomFloor = this.add.tileSprite(400, 300, 800, 600, this.textures.exists('dusk_floor_sewer') ? 'dusk_floor_sewer' : 'floor_sewer').setDepth(0);
             this.roomOverlay = this.add.rectangle(400, 300, 800, 600, 0x330000, 0.3).setDepth(0.5); // Red tint
             
             // Edge walls to contain the arena (no escape except exit door)
@@ -11847,9 +11906,8 @@ class GameScene extends Phaser.Scene {
             this.walls.create(100, 150, 'wall').setScale(1, 3).refreshBody();
             this.walls.create(700, 150, 'wall').setScale(1, 3).refreshBody();
             
-            // Church interior visual
-            this.add.rectangle(400, 100, 400, 150, 0x222222, 0.5).setDepth(1);
-            this.add.text(400, 50, "CHURCH", { fontSize: '18px', fill: '#555' }).setOrigin(0.5).setDepth(2);
+            // Church interior visual — Suburban Dusk landmark (replaces gray placeholder)
+            this._createRoomProp({ type: 'church', x: 400, y: 104 });
             
             // Moonlight patches (detection zones - visual only, stealth handles mechanics)
             this.add.circle(300, 380, 40, 0xffffcc, 0.1).setDepth(1);
@@ -12475,7 +12533,7 @@ class GameScene extends Phaser.Scene {
         if (this.playerShadow && this.player && this.player.active) {
             this.playerShadow.setPosition(this.player.x, this.player.y + 8);
             this.playerShadow.setVisible(this.player.visible);
-            this.playerShadow.setAlpha(this.isDodging ? 0.32 : 0.55);
+            this.playerShadow.setAlpha(this.isDodging ? 0.34 : 0.62);
         }
         if (this.player && this.player.active && !this.isInventoryOpen) {
             let rot = input.aimAngle;
