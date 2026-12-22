@@ -122,6 +122,16 @@ import {
   withUiLayer,
 } from './viewport.js';
 import { InputController } from './inputController.js';
+import {
+  DUSK_VISION,
+  getDuskAlpha,
+  hasHeadset,
+  getHearingRadius,
+  computeVisionPolygon,
+  isPointInVision,
+  acousticProfile,
+  acousticLabelFor,
+} from './vision.js';
 
 /** URL smoke tests: ?smoke=magPickup boots straight into a raid ready to validate mag stow. */
 function getSmokeTestFromUrl() {
@@ -7846,6 +7856,9 @@ class GameScene extends Phaser.Scene {
         this.mapSpawned = false; // Reset map tracking for new level
         this.hasMap = false;     // Map pickup is per-level only
         
+        // Suburban Dusk textures must exist before setupRoom builds ambient pools
+        this._ensureVisionTextures();
+
         // Generate procedural room grid
         this.roomGrid = this.generateRoomGrid(this.currentLevel);
         
@@ -8113,8 +8126,8 @@ class GameScene extends Phaser.Scene {
             this.damageLogText = this.add.text(522, 592, '', { fontSize: '11px', fill: '#dddddd', align: 'left' }).setOrigin(0, 1).setDepth(150).setScrollFactor(0).setVisible(true);
         });
         
-        // Sensory overlay (vision cones, sound radii) - V toggles for testing
-        this.showSensoryOverlay = true;
+        // Sensory debug overlay (vision cones, sound radii) - off by default, V toggles for testing
+        this.showSensoryOverlay = false;
         
         // Laser sight toggle (default on)
         this.laserEnabled = true;
@@ -8134,18 +8147,38 @@ class GameScene extends Phaser.Scene {
             this.pauseText = this.add.text(400, 300, 'PAUSED', { fontSize: '48px', fill: '#fff' }).setOrigin(0.5).setDepth(200).setVisible(false);
         });
 
-        // Lighting & NVG
+        // Suburban Dusk two-layer sight system + proximity sound flags
+        this._duskPulseTween = null;
+        this._ensureVisionTextures();
         this.lightShape = this.make.graphics({ x: 0, y: 0, add: false });
-        const mask = this.lightShape.createGeometryMask();
-        mask.setInvertAlpha(true);
-        this.darkness = this.add.rectangle(400, 300, 800, 600, 0x000000, 0.96).setDepth(90);
-        this.darkness.setMask(mask);
-        this.headsetRingGraphics = this.add.graphics().setDepth(91).setVisible(false);  // ring at 0.85 when headset equipped
-        this.headsetSoundOutlines = this.add.graphics().setDepth(92).setVisible(false);  // blue outlines for enemies in sound radius
+        this.duskMask = this.lightShape.createGeometryMask();
+        this.duskMask.setInvertAlpha(true);
+        this.duskBaseAlpha = getDuskAlpha(this.roomGrid ? this.roomGrid.theme : 'STREET');
+        this.darkness = this.add.rectangle(400, 300, 800, 600, DUSK_VISION.OVERLAY_COLOR, this.duskBaseAlpha).setDepth(90);
+        this.darkness.setMask(this.duskMask);
+        // Layer 2 entity mask: enemies + ground loot render only inside the sightline polygon
+        this.entityVisionShape = this.make.graphics({ x: 0, y: 0, add: false });
+        this.entityVisionMask = this.entityVisionShape.createGeometryMask();
+        // Soft feathered cone wash + warm player glow (additive, above overlay)
+        this.visionFeatherGraphics = this.add.graphics().setDepth(92).setBlendMode(Phaser.BlendModes.ADD);
+        this.playerGlow = this.add.image(400, 300, 'vision_pool').setDepth(92)
+            .setBlendMode(Phaser.BlendModes.ADD).setTint(0xffd9a0).setAlpha(0.28).setScale(1.05);
+        this.acousticGraphics = this.add.graphics().setDepth(94);
+        this.acousticLabels = [];
+        for (let i = 0; i < 10; i++) {
+            const label = this.add.text(0, 0, '', {
+                fontFamily: 'monospace', fontSize: '11px', fontStyle: 'bold',
+                fill: '#ffd9a0', stroke: '#120d08', strokeThickness: 3
+            }).setOrigin(0.5, 1).setDepth(96).setVisible(false);
+            this.acousticLabels.push(label);
+        }
+        this.headsetRingGraphics = this.add.graphics().setDepth(91).setVisible(false);  // legacy headset ring (unused)
+        this.headsetSoundOutlines = this.add.graphics().setDepth(92).setVisible(false);  // legacy blue sound outlines (unused)
         this.nvgLayer = this.add.rectangle(400, 300, 800, 600, 0x00ff00, 0.2).setDepth(95).setVisible(false);
-        
-        this.walkerVisionGraphics = this.add.graphics().setDepth(85).setVisible(true); // Testing: walker + bandit vision cones
-        this.leaperVisionGraphics = this.add.graphics().setDepth(86).setVisible(true); // Testing: leaper sensory
+
+        // Debug overlays OFF by default in live play (V toggles for testing)
+        this.walkerVisionGraphics = this.add.graphics().setDepth(85).setVisible(false);
+        this.leaperVisionGraphics = this.add.graphics().setDepth(86).setVisible(false);
         
         // Low HP Vignette - red edges when health is low
         this.vignetteGraphics = this.add.graphics().setDepth(105);
@@ -8218,6 +8251,29 @@ class GameScene extends Phaser.Scene {
     shutdown() {
         if (window.setupMagPickupTest) delete window.setupMagPickupTest;
         // Clean up graphics objects to prevent errors during transition
+        this._duskPulseTween = null;
+        this.destroyAmbientLightPools();
+        if (this.entityVisionShape) {
+            this.entityVisionShape.destroy();
+            this.entityVisionShape = null;
+            this.entityVisionMask = null;
+        }
+        if (this.visionFeatherGraphics) {
+            this.visionFeatherGraphics.destroy();
+            this.visionFeatherGraphics = null;
+        }
+        if (this.playerGlow) {
+            this.playerGlow.destroy();
+            this.playerGlow = null;
+        }
+        if (this.acousticGraphics) {
+            this.acousticGraphics.destroy();
+            this.acousticGraphics = null;
+        }
+        if (this.acousticLabels) {
+            this.acousticLabels.forEach(l => { if (l && l.scene) l.destroy(); });
+            this.acousticLabels = null;
+        }
         if (this.lightShape) {
             this.lightShape.destroy();
             this.lightShape = null;
@@ -9550,6 +9606,302 @@ class GameScene extends Phaser.Scene {
         
         return grid;
     }
+
+    // =========================================================================
+    // SUBURBAN DUSK LIGHTING / SIGHT / ACOUSTIC FLAGS
+    // =========================================================================
+
+    _ensureVisionTextures() {
+        if (!this.textures.exists('vision_pool')) {
+            const tex = this.textures.createCanvas('vision_pool', 256, 256);
+            const ctx = tex.getContext();
+            const grad = ctx.createRadialGradient(128, 128, 0, 128, 128, 128);
+            grad.addColorStop(0, 'rgba(255,255,255,1)');
+            grad.addColorStop(0.32, 'rgba(255,255,255,0.62)');
+            grad.addColorStop(0.68, 'rgba(255,255,255,0.22)');
+            grad.addColorStop(1, 'rgba(255,255,255,0)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, 256, 256);
+            tex.refresh();
+        }
+        if (!this.textures.exists('vision_lamp')) {
+            const g = this.make.graphics({ x: 0, y: 0, add: false });
+            g.fillStyle(0x252b38, 1); g.fillCircle(12, 12, 10);
+            g.fillStyle(DUSK_VISION.AMBER, 1); g.fillCircle(12, 12, 6.5);
+            g.fillStyle(0xfff1d0, 1); g.fillCircle(12, 12, 3);
+            g.generateTexture('vision_lamp', 24, 24);
+            g.destroy();
+        }
+    }
+
+    destroyAmbientLightPools() {
+        if (this.ambientLightPools) {
+            this.ambientLightPools.forEach(o => { if (o && o.scene) o.destroy(); });
+        }
+        this.ambientLightPools = [];
+        if (this.ambientLampProps) {
+            this.ambientLampProps.forEach(o => { if (o && o.scene) o.destroy(); });
+        }
+        this.ambientLampProps = [];
+    }
+
+    addAmbientPool(x, y, radius, alpha = 0.34, color = DUSK_VISION.AMBER) {
+        if (!this.scene || !this.textures.exists('vision_pool')) return null;
+        const img = this.add.image(x, y, 'vision_pool').setDepth(91)
+            .setBlendMode(Phaser.BlendModes.ADD)
+            .setTint(color)
+            .setAlpha(alpha)
+            .setScale(radius / 128);
+        if (!this.ambientLightPools) this.ambientLightPools = [];
+        this.ambientLightPools.push(img);
+        return img;
+    }
+
+    _spotBlocked(x, y, margin = 26) {
+        if (!this.walls) return false;
+        for (const wall of this.walls.getChildren()) {
+            if (!wall.body) continue;
+            if (x > wall.body.x - margin && x < wall.body.x + wall.body.width + margin &&
+                y > wall.body.y - margin && y < wall.body.y + wall.body.height + margin) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    refreshAmbientLightPools(roomData) {
+        this.destroyAmbientLightPools();
+        if (!roomData || !roomData.connections) return;
+        const theme = (this.roomGrid && this.roomGrid.theme) || 'STREET';
+
+        // Warm amber pools at doorways so exits read through the dusk
+        const doorSpots = {
+            north: { x: 400, y: 44 }, south: { x: 400, y: 556 },
+            east: { x: 756, y: 300 }, west: { x: 44, y: 300 }
+        };
+        Object.entries(roomData.connections || {}).forEach(([dir, target]) => {
+            if (target === null) return;
+            const p = doorSpots[dir];
+            if (p) this.addAmbientPool(p.x, p.y, 96, 0.30, DUSK_VISION.AMBER);
+        });
+        if (roomData.isExit && this.door && this.door.x >= 0) {
+            this.addAmbientPool(this.door.x, this.door.y, 128, 0.36, 0xffc56a);
+        }
+        if (roomData.hasRiskRoom && !roomData.riskRoomCleared) {
+            this.addAmbientPool(750, 500, 84, 0.24, 0xff8a4c);
+        }
+
+        // Outdoor streetlamps: candidate spots, skip any embedded in walls
+        if (theme === 'STREET' || theme === 'ROOFTOP' || theme === 'CEMETERY') {
+            const candidates = theme === 'STREET'
+                ? [{ x: 120, y: 110 }, { x: 680, y: 490 }, { x: 690, y: 130 }, { x: 110, y: 490 }]
+                : theme === 'ROOFTOP'
+                    ? [{ x: 130, y: 130 }, { x: 670, y: 470 }, { x: 670, y: 130 }]
+                    : [{ x: 120, y: 300 }, { x: 680, y: 300 }, { x: 400, y: 120 }];
+            let placed = 0;
+            for (const c of candidates) {
+                if (placed >= 3) break;
+                if (this._spotBlocked(c.x, c.y, 34)) continue;
+                const lamp = this.add.image(c.x, c.y, 'vision_lamp').setDepth(12).setScale(1.15);
+                if (!this.ambientLampProps) this.ambientLampProps = [];
+                this.ambientLampProps.push(lamp);
+                this.addAmbientPool(c.x, c.y, 150, 0.42, DUSK_VISION.AMBER);
+                placed++;
+            }
+        }
+
+        // Extraction beacon glow
+        if (this.extractionActive && this.door && this.door.x >= 0) {
+            this.addAmbientPool(this.door.x, this.door.y, 170, 0.44, 0xff6b4a);
+        }
+    }
+
+    getWallRects() {
+        const rects = [];
+        if (!this.walls || !this.walls.getChildren) return rects;
+        for (const wall of this.walls.getChildren()) {
+            if (!wall || !wall.body) continue;
+            rects.push({ x: wall.body.x, y: wall.body.y, width: wall.body.width, height: wall.body.height });
+        }
+        return rects;
+    }
+
+    /**
+     * Two-layer sight + proximity sound flags:
+     *  Layer 1: twilight-indigo overlay (0x141b29, 0.58 outdoors / 0.82 interiors) + amber ambient pools.
+     *  Layer 2: wall-occluded raycast vision cone reveals the world and masks enemies/loot.
+     *  Layer 3: unseen nearby enemies emit amber->crimson acoustic ripples (+ headset labels).
+     */
+    updateSuburbanDuskVision(time, input) {
+        if (!this.player || !this.player.active) return;
+        if (!this.darkness || !this.lightShape || !this.entityVisionShape) return;
+
+        const theme = (this.roomGrid && this.roomGrid.theme) || 'STREET';
+        this.duskBaseAlpha = getDuskAlpha(theme);
+        if (!this._duskPulseTween) this.darkness.setFillStyle(DUSK_VISION.OVERLAY_COLOR, this.duskBaseAlpha);
+
+        const stats = this.playerStats || {};
+        const headset = hasHeadset(stats);
+        const px = this.player.x;
+        const py = this.player.y;
+        const aim = (input && typeof input.aimAngle === 'number') ? input.aimAngle : this.getAimAngle();
+        const wallRects = this.getWallRects();
+        const coneRange = DUSK_VISION.CONE_RANGE;
+        const coneHalf = DUSK_VISION.CONE_HALF_ANGLE;
+        const polygon = computeVisionPolygon(px, py, aim, coneHalf, coneRange, wallRects, DUSK_VISION.CONE_RAYS);
+
+        // --- Layer 2 mask: reveal world inside sight polygon + close personal circle ---
+        this.lightShape.clear();
+        this.lightShape.fillStyle(0xffffff, 1);
+        this.lightShape.fillCircle(px, py, DUSK_VISION.CLOSE_VISIBLE_RADIUS + 12);
+        if (polygon.length > 1) {
+            this.lightShape.beginPath();
+            this.lightShape.moveTo(px, py);
+            for (const p of polygon) this.lightShape.lineTo(p.x, p.y);
+            this.lightShape.closePath();
+            this.lightShape.fillPath();
+        }
+
+        // Entity mask: same sightline polygon (threats materialize only inside the cone)
+        this.entityVisionShape.clear();
+        if (this.nvgOn) {
+            this.entityVisionShape.fillStyle(0xffffff, 1);
+            this.entityVisionShape.fillRect(0, 0, 800, 600);
+        } else {
+            this.entityVisionShape.fillStyle(0xffffff, 1);
+            this.entityVisionShape.fillCircle(px, py, DUSK_VISION.CLOSE_VISIBLE_RADIUS);
+            if (polygon.length > 1) {
+                this.entityVisionShape.beginPath();
+                this.entityVisionShape.moveTo(px, py);
+                for (const p of polygon) this.entityVisionShape.lineTo(p.x, p.y);
+                this.entityVisionShape.closePath();
+                this.entityVisionShape.fillPath();
+            }
+        }
+        this._applyEntityVisionMask();
+
+        // --- Soft feathered cone wash + warm player glow ---
+        const feather = this.visionFeatherGraphics;
+        if (feather) {
+            feather.clear();
+            if (!this.nvgOn) {
+                // Outer haze around the cone
+                this._drawConePolygon(feather, px, py, aim, coneHalf * 1.12, coneRange * 1.03, wallRects, 0xffd9a0, 0.055);
+                // Main warm cone
+                this._drawConePolygon(feather, px, py, aim, coneHalf, coneRange, wallRects, 0xfff0d2, 0.085);
+                // Bright inner core
+                this._drawConePolygon(feather, px, py, aim, coneHalf * 0.58, coneRange * 0.86, wallRects, 0xfff7e6, 0.075);
+                // Flashlight boosts the core when on
+                if (stats.hasFlashlight !== false && this.flashlightOn) {
+                    const flashRange = this.hasNoGoodArms() ? CONFIG.PLAYER.FLASHLIGHT_RANGE * 0.4 : CONFIG.PLAYER.FLASHLIGHT_RANGE;
+                    this._drawConePolygon(feather, px, py, aim, CONFIG.PLAYER.FLASHLIGHT_ANGLE, flashRange, wallRects, 0xfff3d6, 0.09);
+                }
+            }
+            if (this.playerGlow) {
+                this.playerGlow.setPosition(px, py);
+                this.playerGlow.setVisible(!this.nvgOn);
+                this.playerGlow.setAlpha(0.26);
+            }
+        }
+
+        // --- Layer 3: proximity sound flags for unseen enemies ---
+        this._drawAcousticFlags(time, px, py, aim, coneHalf, coneRange, wallRects, stats, headset);
+
+        // Keep legacy headset outline layer off — acoustic ripples/labels replace it
+        if (this.headsetSoundOutlines) {
+            this.headsetSoundOutlines.clear();
+            this.headsetSoundOutlines.setVisible(false);
+        }
+
+        // Mark in-cone enemies as revealed for health bars / alert markers
+        if (this.enemies && this.enemies.getChildren) {
+            for (const e of this.enemies.getChildren()) {
+                if (!e || !e.active || e.isCorpse) continue;
+                if (isPointInVision(e.x, e.y, px, py, aim, coneHalf, coneRange, wallRects)) {
+                    e.revealedByVisionCone = true;
+                } else {
+                    e.revealedByVisionCone = false;
+                }
+            }
+        }
+    }
+
+    _drawConePolygon(g, ox, oy, aim, halfAngle, range, wallRects, color, alpha) {
+        const pts = computeVisionPolygon(ox, oy, aim, halfAngle, range, wallRects, 36);
+        if (pts.length < 2) return;
+        g.fillStyle(color, alpha);
+        g.beginPath();
+        g.moveTo(ox, oy);
+        for (const p of pts) g.lineTo(p.x, p.y);
+        g.closePath();
+        g.fillPath();
+    }
+
+    _applyEntityVisionMask() {
+        if (!this.entityVisionMask) return;
+        const apply = (obj) => {
+            if (!obj || typeof obj.setMask !== 'function') return;
+            if (obj.__duskMaskApplied === this.entityVisionMask) return;
+            obj.setMask(this.entityVisionMask);
+            obj.__duskMaskApplied = this.entityVisionMask;
+        };
+        if (this.enemies) this.enemies.getChildren().forEach(apply);
+        if (this.pickups) this.pickups.getChildren().forEach(apply);
+        if (this.droppedInventoryItems) this.droppedInventoryItems.getChildren().forEach(apply);
+        if (this.skulls) this.skulls.getChildren().forEach(apply);
+    }
+
+    _drawAcousticFlags(time, px, py, aim, coneHalf, coneRange, wallRects, stats, headset) {
+        const g = this.acousticGraphics;
+        if (!g) return;
+        g.clear();
+        let labelIndex = 0;
+        const labels = this.acousticLabels || [];
+        labels.forEach(l => l.setVisible(false));
+
+        const hearingRadius = getHearingRadius(stats);
+        const enemies = (this.enemies && this.enemies.getChildren) ? this.enemies.getChildren() : [];
+        for (const e of enemies) {
+            if (!e || !e.active || e.isCorpse) continue;
+            const dx = e.x - px;
+            const dy = e.y - py;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+            if (dist > hearingRadius) continue;
+            // Seen enemies are drawn directly — sound flags are only for unseen threats
+            if (isPointInVision(e.x, e.y, px, py, aim, coneHalf, coneRange, wallRects)) continue;
+            if (dist <= DUSK_VISION.CLOSE_VISIBLE_RADIUS) continue;
+
+            const profile = acousticProfile(dist, hearingRadius);
+            const maxR = 26 + profile.intensity * 30;
+            const count = DUSK_VISION.RIPPLE_COUNT;
+            const seed = (e.__acousticSeed != null) ? e.__acousticSeed : (e.__acousticSeed = (e.x * 0.37 + e.y * 0.73) % profile.periodMs);
+            const lineAlphaBase = headset ? 0.34 : 0.24;
+            for (let k = 0; k < count; k++) {
+                const phase = (((time + seed + (k * profile.periodMs) / count) % profile.periodMs) + profile.periodMs) % profile.periodMs / profile.periodMs;
+                const r = 6 + phase * maxR;
+                const alpha = (1 - phase) * (lineAlphaBase + 0.52 * profile.intensity);
+                g.lineStyle(headset ? 2.5 : 2, profile.color, alpha);
+                g.strokeCircle(e.x, e.y, r);
+            }
+
+            if (headset && labelIndex < labels.length) {
+                const speed = e.body ? Math.sqrt(e.body.velocity.x * e.body.velocity.x + e.body.velocity.y * e.body.velocity.y) : 0;
+                const moving = speed > 10;
+                const recentFire = e.enemyType === 'bandit' && e.lastFired && (time - e.lastFired) < 450;
+                const state = e.enemyType === 'walker' ? e.walkerState
+                    : e.enemyType === 'bandit' ? e.banditState
+                    : e.enemyType === 'leaper' ? e.state : null;
+                const labelText = acousticLabelFor({ type: e.enemyType, state, moving, recentFire });
+                if (labelText) {
+                    const label = labels[labelIndex++];
+                    label.setText(labelText);
+                    label.setColor(labelText === 'GUNFIRE' ? '#ff6b5e' : '#ffd9a0');
+                    label.setPosition(e.x, e.y - 24);
+                    label.setVisible(true);
+                }
+            }
+        }
+    }
     
     setupRoom(roomData) {
         // Clear existing room elements (walls, floor)
@@ -9703,6 +10055,8 @@ class GameScene extends Phaser.Scene {
         
         // Update minimap
         this.updateMinimap();
+        // Rebuild warm amber ambient pools for this room (doors / lamps / beacons)
+        this.refreshAmbientLightPools(roomData);
     }
 
     /** Create a crate with consistent depth/visibility so it always renders above floor. */
@@ -11061,7 +11415,13 @@ class GameScene extends Phaser.Scene {
         if (this.extractionActive) return;
         this.extractionActive = true;
         sfx.extractionStart();
-        this.tweens.add({ targets: this.darkness, alpha: 0.2, duration: 500, yoyo: true, repeat: -1 });
+        this.duskBaseAlpha = getDuskAlpha(this.roomGrid ? this.roomGrid.theme : 'STREET');
+        this._duskPulseTween = this.tweens.add({
+            targets: this.darkness,
+            alpha: { from: this.duskBaseAlpha, to: this.duskBaseAlpha * 0.55 },
+            duration: 500, yoyo: true, repeat: -1
+        });
+        if (this.door && this.door.x >= 0) this.addAmbientPool(this.door.x, this.door.y, 170, 0.44, 0xff6b4a);
         this.showFloatingText(400, 300, "BEACON ONLINE! SURVIVE 15s!", 0xff0000);
         this.spawnEnemy('bandit', 100, 100);
         this.spawnEnemy('bandit', 700, 100);
@@ -11334,39 +11694,13 @@ class GameScene extends Phaser.Scene {
             }
         }
 
-        // Update lighting (with safety check for scene transitions)
-        if (this.lightShape && this.lightShape.scene) {
-            this.lightShape.clear();
-            const armor = this.playerStats.armor || {};
-            const headsetEquipped = (armor.head && armor.head.itemId === 'headset') || (armor.ears && armor.ears.itemId === 'headset');
-            const baseRadius = CONFIG.PLAYER.LIGHT_RADIUS;
-            this.lightShape.fillStyle(0xffffff, 1);
-            this.lightShape.fillCircle(this.player.x, this.player.y, baseRadius);
-            // Headset: sound-oriented — no alpha ring; blue outlines for enemies in sound radius (similar to leaper gunshot hearing, doubled so you see them before they jump)
-            if (headsetEquipped) {
-                const soundRadius = (CONFIG.ENEMIES.LEAPER && CONFIG.ENEMIES.LEAPER.SOUND_RADIUS) ? CONFIG.ENEMIES.LEAPER.SOUND_RADIUS * 2 : baseRadius * 4;  // 360 or 240
-                this.headsetSoundOutlines.clear();
-                this.headsetSoundOutlines.lineStyle(2, 0x0088ff, 1);
-                this.enemies.getChildren().forEach(e => {
-                    if (!e.active) return;
-                    const dist = Phaser.Math.Distance.Between(this.player.x, this.player.y, e.x, e.y);
-                    if (dist <= soundRadius) {
-                        this.headsetSoundOutlines.strokeCircle(e.x, e.y, 18);
-                    }
-                });
-                this.headsetSoundOutlines.setVisible(true);
-            } else {
-                if (this.headsetSoundOutlines) {
-                    this.headsetSoundOutlines.clear();
-                    this.headsetSoundOutlines.setVisible(false);
-                }
-            }
+        // Suburban Dusk two-layer sight + proximity sound flags
+        if (this.player && this.player.active && this.darkness && this.lightShape && this.lightShape.scene) {
+            this.updateSuburbanDuskVision(time, input);
+            // Flashlight cone still rouses walkers that it touches (existing behavior)
             if (this.playerStats.hasFlashlight && this.flashlightOn) {
                 const flashRange = this.hasNoGoodArms() ? CONFIG.PLAYER.FLASHLIGHT_RANGE * 0.4 : CONFIG.PLAYER.FLASHLIGHT_RANGE;
                 const angle = input.aimAngle;
-                this.lightShape.fillStyle(0xffffff);
-                this.lightShape.slice(this.player.x, this.player.y, flashRange, angle - CONFIG.PLAYER.FLASHLIGHT_ANGLE, angle + CONFIG.PLAYER.FLASHLIGHT_ANGLE);
-                this.lightShape.fill();
                 this.enemies.getChildren().forEach(e => {
                     if (!e.active) return;
                     const dist = Phaser.Math.Distance.Between(this.player.x, this.player.y, e.x, e.y);
@@ -13238,7 +13572,7 @@ class GameScene extends Phaser.Scene {
                 break;
             case 'headset':
                 sfx.loot();
-                this.playerStats.armor.head = { name: 'HEADSET', durability: 30, maxDurability: 30, itemId: 'headset' };
+                this.playerStats.armor.ears = { name: 'HEADSET', durability: 30, maxDurability: 30, itemId: 'headset' };
                 txt = "HEADSET EQUIPPED"; col = 0x00ff00;
                 break;
             case 'vest':
