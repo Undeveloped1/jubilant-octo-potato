@@ -46,12 +46,31 @@ import {
     moveOnOverworld,
     findNearbyOverworldPortal,
     findNearbyFloorPortal,
+    findNearbyInteriorDoor,
+    findNearbyContainer,
+    INTERIOR_DOOR_REACH,
+    INTERIOR_CONTAINER_REACH,
     findExteriorExitPoint,
 } from './suburbsGeometry.js';
 import { computeVisionPolygon, DUSK_VISION } from '../vision.js';
 import { createInputController } from '../inputController.js';
 import { createSuburbsHud } from '../ui/suburbsHud.js';
 import { createInteractPrompt } from '../ui/interactPrompt.js';
+import {
+    populateHouseFloor,
+    buildPopulationCollisionGeom,
+    openDoor,
+    NOISE_RADIUS,
+} from './roomArchetypes.js';
+import {
+    ATLAS_KEY,
+    registerSuburbsAtlas,
+    containerFrameName,
+    containerTint,
+    doorFrameName,
+} from './suburbsAtlas.js';
+import { createNoisePulse, stepNoisePulses, noisePulseRadius } from './noisePulses.js';
+import { createLootDrawer, containerInteractVerb, markContainerOpened } from '../ui/lootDrawer.js';
 
 /* ------------------------------------------------------------------------- *\
  * Tuning
@@ -133,6 +152,9 @@ export class SuburbsScene extends Phaser.Scene {
         /* ---------- geometry ---------- */
         this.overworldGeom = buildOverworldGeometry();
         this._floorGeomCache = new Map();
+        this._populationCache = new Map();
+        this._collisionGeomCache = new Map();
+        this._currentPopulation = null;
 
         /* ---------- state ---------- */
         this.mode = 'overworld'; // 'overworld' | 'interior'
@@ -150,23 +172,65 @@ export class SuburbsScene extends Phaser.Scene {
         this._lastFxDrawMs = -999;
         this._lastPerfMs = -999;
         this._visionCache = { mode: null, x: NaN, y: NaN, angle: NaN, outerPts: null, innerPts: null };
+        this.noisePulses = [];
+        this.collectedLoot = [];
 
         /* ---------- render layers ---------- */
         this.worldGfx = this.add.graphics().setDepth(0);
         this.overworldRT = null;
         this._interiorRTCache = new Map();
         this._activeInteriorRT = null;
+        // Layer 2: interactive containers + one-way door panels from ONE atlas texture.
+        this._propLayer = this.add.container(0, 0).setDepth(2);
+        this._containerSprites = new Map();
+        this._doorSprites = new Map();
         this.labelLayer = this.add.container(0, 0).setDepth(3);
         this.overlayGfx = this.add.graphics().setDepth(10);
         this.fxGfx = this.add.graphics().setDepth(11);
+        this.noiseGfx = this.add.graphics().setDepth(11);
         this.visionGfx = this.add.graphics().setDepth(12);
         this.playerGfx = this.add.graphics().setDepth(13);
+
+        // Runtime packed Sprite Atlas (suburbs_atlas) — Canvas2D → Phaser texture.
+        registerSuburbsAtlas(this);
 
         /* ---------- HUD ---------- */
         this.hud = createSuburbsHud({
             onMenu: () => this._setPaused(true),
             onResume: () => this._setPaused(false),
             onPauseMenu: () => this._goMainMenu(),
+        });
+
+        /* ---------- search / loot bottom-sheet drawer ---------- */
+        this.lootDrawer = createLootDrawer({
+            onOpen: (container) => {
+                this._refreshContainerSprite(container);
+            },
+            onTake: (container, detail) => {
+                if (detail && detail.item) {
+                    this.collectedLoot.push({
+                        id: detail.item.id,
+                        label: detail.item.label,
+                        category: detail.item.category,
+                        containerId: container.id,
+                    });
+                    if (this.hud) this.hud.toast(`TAKEN · ${String(detail.item.label).toUpperCase()}`, 'info');
+                }
+                this._refreshContainerSprite(container);
+            },
+            onTakeAll: (container, detail) => {
+                const items = (detail && detail.items) || [];
+                for (const it of items) {
+                    this.collectedLoot.push({ id: it.id, label: it.label, category: it.category, containerId: container.id });
+                }
+                this._refreshContainerSprite(container);
+                if (this.hud) this.hud.toast(`${String(container.label).toUpperCase()} — EMPTIED`, 'info');
+            },
+            onClose: (container) => {
+                if (container) this._refreshContainerSprite(container);
+                this._lastPrompt = '';
+                this._updateHud();
+            },
         });
 
         /* ---------- unified input ---------- */
@@ -202,10 +266,22 @@ export class SuburbsScene extends Phaser.Scene {
             this.interactPrompt.destroy();
             this.interactPrompt = null;
         }
+        if (this.lootDrawer) {
+            this.lootDrawer.destroy();
+            this.lootDrawer = null;
+        }
         if (this.hud) {
             this.hud.destroy();
             this.hud = null;
         }
+        if (this._propLayer) {
+            this._propLayer.removeAll(true);
+            this._propLayer.destroy();
+            this._propLayer = null;
+        }
+        this._containerSprites && this._containerSprites.clear();
+        this._doorSprites && this._doorSprites.clear();
+        this.noisePulses = [];
         if (this.labelLayer) {
             this.labelLayer.removeAll(true);
         }
@@ -235,6 +311,48 @@ export class SuburbsScene extends Phaser.Scene {
         return this._floorGeomCache.get(key);
     }
 
+    /**
+     * Deterministic Room Archetype population for a house floor (furniture,
+     * containers + rolled loot, one-way doors, room decor). Cached for the whole
+     * run so container states and opened doors persist across house/overworld
+     * transitions.
+     */
+    _getFloorPopulation(house, floorNumber) {
+        const key = `${house.id}:${floorNumber}`;
+        if (!this._populationCache.has(key)) {
+            const base = this._getFloorGeom(house, floorNumber);
+            this._populationCache.set(key, populateHouseFloor(house, base, floorNumber));
+        }
+        return this._populationCache.get(key);
+    }
+
+    /**
+     * Floor geometry with SOLID furniture/containers + closed/locked door rects
+     * merged into `wallRects` — used by both `moveOnFloor` collision and the
+     * 32-ray vision-cone occlusion. Rebuilt whenever a one-way door opens.
+     */
+    _getFloorCollisionGeom(house, floorNumber) {
+        const key = `${house.id}:${floorNumber}`;
+        if (!this._collisionGeomCache.has(key)) {
+            const base = this._getFloorGeom(house, floorNumber);
+            const pop = this._getFloorPopulation(house, floorNumber);
+            this._collisionGeomCache.set(key, buildPopulationCollisionGeom(base, pop));
+        }
+        return this._collisionGeomCache.get(key);
+    }
+
+    _refreshCollisionGeom() {
+        if (!this.house || !this._currentPopulation) return;
+        const key = `${this.house.id}:${this.floorNumber}`;
+        const base = this._getFloorGeom(this.house, this.floorNumber);
+        const next = buildPopulationCollisionGeom(base, this._currentPopulation);
+        this._collisionGeomCache.set(key, next);
+        this.geom = next;
+        // Force the cached 32-ray vision cone to recompute against new blockers.
+        this._visionCache.mode = null;
+        this._visionCache.outerPts = null;
+    }
+
     /* --------------------------------------------------------------------- *\
      * Update loop
      * --------------------------------------------------------------------- */
@@ -245,16 +363,27 @@ export class SuburbsScene extends Phaser.Scene {
         if (!this.inputController) return;
         const frame = this.inputController.update();
 
-        // Pause toggle (Esc / PAUSE pill)
+        // Pause toggle (Esc / PAUSE pill) — Esc/PAUSE closes the loot sheet first.
         if (frame.pause) {
-            this._setPaused(!this.paused);
+            if (this.lootDrawer && this.lootDrawer.isOpen()) this._closeLootDrawer();
+            else this._setPaused(!this.paused);
         }
+        const lootOpen = !!(this.lootDrawer && this.lootDrawer.isOpen());
         if (this.paused) {
             this._updateHud();
             return;
         }
 
         if (this.transitioning) {
+            this._updateHud();
+            return;
+        }
+
+        if (lootOpen) {
+            // Freeze the player while the Search/Loot bottom sheet is open, but
+            // keep camera + dynamic FX (noise rings) alive underneath it.
+            this._updateCamera(dt);
+            this._drawDynamic(time);
             this._updateHud();
             return;
         }
@@ -289,7 +418,8 @@ export class SuburbsScene extends Phaser.Scene {
 
         // --- PACK pill / Tab ---
         if (frame.toggleInventory) {
-            if (this.hud) this.hud.toast('PACK — empty (architecture pass · no loot yet)', 'info');
+            const n = this.collectedLoot.length;
+            if (this.hud) this.hud.toast(n ? `PACK — ${n} ITEM${n === 1 ? '' : 'S'} COLLECTED` : 'PACK — empty', 'info');
         }
 
         this._updateCamera(dt);
@@ -330,17 +460,70 @@ export class SuburbsScene extends Phaser.Scene {
             }
             return { kind: 'door', action: 'open', label: `${portal.house} FRONT DOOR` };
         }
-        const p = findNearbyFloorPortal(this.geom, this.pos.x, this.pos.y);
-        if (!p) return null;
-        if (p.kind === 'stairs') {
-            return { kind: 'stairs', direction: p.direction === 'down' ? 'down' : 'up' };
+        const hit = this._findInteriorInteractable();
+        return hit ? hit.target : null;
+    }
+
+    /**
+     * Nearest interactable on the current interior floor: exterior/stairs
+     * portal, closed/locked one-way door, or searchable container. Each entry
+     * carries the Contextual Interact Popup target descriptor.
+     */
+    _findInteriorInteractable() {
+        const x = this.pos.x;
+        const y = this.pos.y;
+        const pop = this._currentPopulation;
+        let best = null;
+
+        const p = findNearbyFloorPortal(this.geom, x, y);
+        if (p) {
+            const dist = Math.hypot(x - p.standPx.x, y - p.standPx.y);
+            best = {
+                type: 'portal',
+                item: p,
+                dist,
+                target: p.kind === 'stairs'
+                    ? { kind: 'stairs', direction: p.direction === 'down' ? 'down' : 'up' }
+                    : { kind: 'exit', label: 'SUBURBS' },
+            };
         }
-        return { kind: 'exit', label: 'SUBURBS' };
+
+        const doorHit = pop ? findNearbyInteriorDoor(pop, x, y, INTERIOR_DOOR_REACH) : null;
+        if (doorHit && (!best || doorHit.dist < best.dist)) {
+            const d = doorHit.door;
+            const locked = d.state === 'locked' || d.verb === 'FORCE OPEN';
+            best = {
+                type: 'door',
+                item: d,
+                dist: doorHit.dist,
+                target: locked
+                    ? { kind: 'door', verb: 'FORCE OPEN', label: `LOCKED ${d.label.toUpperCase()}`, source: 'interior-door', id: d.id }
+                    : { kind: 'door', verb: 'OPEN', label: d.label.toUpperCase(), source: 'interior-door', id: d.id },
+            };
+        }
+
+        const contHit = pop ? findNearbyContainer(pop, x, y, INTERIOR_CONTAINER_REACH) : null;
+        if (contHit && (!best || contHit.dist < best.dist)) {
+            const c = contHit.container;
+            best = {
+                type: 'container',
+                item: c,
+                dist: contHit.dist,
+                target: {
+                    kind: 'container',
+                    verb: containerInteractVerb(c),
+                    label: c.label.toUpperCase(),
+                    source: 'container',
+                    id: c.id,
+                },
+            };
+        }
+        return best;
     }
 
     _syncInteractPrompt() {
         if (!this.interactPrompt) return;
-        if (this.paused || this.transitioning) {
+        if (this.paused || this.transitioning || (this.lootDrawer && this.lootDrawer.isOpen())) {
             this.interactPrompt.hide();
             return;
         }
@@ -353,7 +536,16 @@ export class SuburbsScene extends Phaser.Scene {
             if (portal) this._enterHouse(portal.house, portal.exit);
             return;
         }
-        const p = findNearbyFloorPortal(this.geom, this.pos.x, this.pos.y);
+        const hit = this._findInteriorInteractable();
+        if (hit && hit.type === 'door') {
+            this._interactDoor(hit.item);
+            return;
+        }
+        if (hit && hit.type === 'container') {
+            this._interactContainer(hit.item);
+            return;
+        }
+        const p = hit && hit.type === 'portal' ? hit.item : findNearbyFloorPortal(this.geom, this.pos.x, this.pos.y);
         if (!p) return;
         if (p.kind === 'stairs') {
             this._switchFloor(this.house, p.target.floor, p.targetPx);
@@ -362,14 +554,99 @@ export class SuburbsScene extends Phaser.Scene {
         }
     }
 
+    /** One-way interior door: push open (quiet) or force locked (noisy ring). */
+    _interactDoor(door) {
+        if (!door || !door.operable || door.state === 'open') return;
+        const forced = door.state === 'locked' || door.verb === 'FORCE OPEN';
+        const opened = openDoor(door, { forced });
+        const pop = this._currentPopulation;
+        if (pop && Array.isArray(pop.doors)) {
+            const idx = pop.doors.findIndex((d) => d.id === door.id);
+            if (idx >= 0) pop.doors[idx] = opened;
+        }
+        this._refreshCollisionGeom();
+        const spr = this._doorSprites && this._doorSprites.get(opened.id);
+        if (spr) {
+            spr.setFrame(doorFrameName('open'));
+            spr.setAlpha(0.38);
+        }
+        if (forced) {
+            this._emitNoisePulse(opened.cx, opened.cy, NOISE_RADIUS.forceLockedDoor, true);
+            if (this.hud) this.hud.toast(`${String(opened.label).toUpperCase()} — FORCED OPEN`, 'warn');
+        } else if (this.hud) {
+            this.hud.toast(`${String(opened.label).toUpperCase()} — OPENED`, 'info');
+        }
+    }
+
+    /** Search / Break In / Unlock a container → open the bottom-sheet loot drawer. */
+    _interactContainer(container) {
+        if (!container) return;
+        const verb = containerInteractVerb(container);
+        let noiseRadius = 0;
+        let loud = false;
+        if (verb === 'UNLOCK') {
+            container.locked = false;
+            noiseRadius = container.noiseRadius || NOISE_RADIUS.crackSafe;
+            loud = false;
+        } else if (verb === 'BREAK IN') {
+            container.brokenIn = true;
+            container.locked = false;
+            noiseRadius = container.noiseRadius || NOISE_RADIUS.carCabinBreakIn;
+            loud = true;
+        }
+        if (noiseRadius > 0) {
+            this._emitNoisePulse(
+                container.x + container.width / 2,
+                container.y + container.height / 2,
+                noiseRadius,
+                loud
+            );
+        }
+        markContainerOpened(container);
+        this._refreshContainerSprite(container);
+        if (this.lootDrawer) this.lootDrawer.open(container);
+        this._lastPrompt = '';
+        this._updateHud();
+    }
+
+    _closeLootDrawer() {
+        if (this.lootDrawer && this.lootDrawer.isOpen()) this.lootDrawer.close();
+        this._lastPrompt = '';
+        this._updateHud();
+    }
+
+    _refreshContainerSprite(container) {
+        if (!container || !this._containerSprites) return;
+        const img = this._containerSprites.get(container.id);
+        if (!img) return;
+        img.setFrame(containerFrameName(container));
+        if (typeof img.setTint === 'function') img.setTint(containerTint(container));
+        if (typeof img.setAlpha === 'function') {
+            img.setAlpha(container.state === 'empty' ? 0.7 : (container.solid ? 1 : 0.92));
+        }
+    }
+
+    _emitNoisePulse(x, y, radius, loud = true) {
+        const pulse = createNoisePulse({
+            x,
+            y,
+            radius: Math.max(60, radius || NOISE_RADIUS.carCabinBreakIn),
+            loud,
+            now: this._clock * 1000,
+        });
+        this.noisePulses.push(pulse);
+        return pulse;
+    }
+
     _enterHouse(houseId, exit) {
         const house = HOUSES.find((h) => h.id === houseId);
         if (!house) return;
         const p = house.portals[exit];
         if (!p) return;
         const geom = this._getFloorGeom(house, 1);
+        const collision = this._getFloorCollisionGeom(house, 1);
         let arrival = { x: p.spawn.x * INTERIOR_SCALE, y: p.spawn.y * INTERIOR_SCALE };
-        if (!isFloorWalkable(geom, arrival.x, arrival.y, PLAYER_RADIUS)) {
+        if (!isFloorWalkable(collision, arrival.x, arrival.y, PLAYER_RADIUS)) {
             const match = geom.portals.find((q) => q.kind === 'exterior' && q.exit === exit);
             if (match) arrival = { x: match.standPx.x, y: match.standPx.y };
         }
@@ -377,7 +654,8 @@ export class SuburbsScene extends Phaser.Scene {
             this.mode = 'interior';
             this.house = house;
             this.floorNumber = 1;
-            this.geom = geom;
+            this._currentPopulation = this._getFloorPopulation(house, 1);
+            this.geom = this._getFloorCollisionGeom(house, 1);
             this.pos = { x: arrival.x, y: arrival.y };
             this._renderInterior();
         });
@@ -385,14 +663,16 @@ export class SuburbsScene extends Phaser.Scene {
 
     _switchFloor(house, floorNumber, targetPx) {
         const geom = this._getFloorGeom(house, floorNumber);
+        const collision = this._getFloorCollisionGeom(house, floorNumber);
         let arrival = { x: targetPx.x, y: targetPx.y };
-        if (!isFloorWalkable(geom, arrival.x, arrival.y, PLAYER_RADIUS)) {
+        if (!isFloorWalkable(collision, arrival.x, arrival.y, PLAYER_RADIUS)) {
             const stairs = geom.portals.find((q) => q.kind === 'stairs');
             if (stairs) arrival = { x: stairs.standPx.x, y: stairs.standPx.y };
         }
         this._transition(() => {
             this.floorNumber = floorNumber;
-            this.geom = geom;
+            this._currentPopulation = this._getFloorPopulation(house, floorNumber);
+            this.geom = this._getFloorCollisionGeom(house, floorNumber);
             this.pos = { x: arrival.x, y: arrival.y };
             this._renderInterior();
         });
@@ -407,7 +687,9 @@ export class SuburbsScene extends Phaser.Scene {
             this.mode = 'overworld';
             this.house = null;
             this.floorNumber = 0;
+            this._currentPopulation = null;
             this.geom = this.overworldGeom;
+            this.noisePulses.length = 0;
             this.pos = { x: pt.x, y: pt.y };
             this._renderOverworld();
         });
@@ -504,7 +786,7 @@ export class SuburbsScene extends Phaser.Scene {
             const near = findNearbyOverworldPortal(this.pos.x, this.pos.y);
             const sub = near
                 ? `${near.house} · ${near.exit.toUpperCase()} DOOR · ${near.template.toUpperCase()}`
-                : 'OVERWORLD · START X · NO ENEMIES · NO LOOT';
+                : 'OVERWORLD · START X · NO ENEMIES · LOOT INSIDE HOUSES';
             this.hud.update({ title: 'SUBURBS CUL-DE-SAC', sub });
         } else {
             const room = roomAtPixel(this.geom, this.pos.x, this.pos.y);
@@ -553,6 +835,9 @@ export class SuburbsScene extends Phaser.Scene {
         g.clear();
         this.fxGfx.clear();
         this.visionGfx.clear();
+        if (this.noiseGfx) this.noiseGfx.clear();
+        this.noisePulses.length = 0;
+        this._clearInteriorProps();
         this._clearLabels();
         this._lastFxDrawMs = -999;
         this._visionCache.mode = null;
@@ -976,6 +1261,333 @@ export class SuburbsScene extends Phaser.Scene {
      * INTERIOR RENDER
      * --------------------------------------------------------------------- */
 
+    _clearInteriorProps() {
+        if (this._propLayer) this._propLayer.removeAll(true);
+        if (this._containerSprites) this._containerSprites.clear();
+        if (this._doorSprites) this._doorSprites.clear();
+    }
+
+    /**
+     * Layer 2: interactive containers + one-way door panels as Phaser Images
+     * from the ONE packed `suburbs_atlas` texture. State changes swap frames /
+     * tint — zero Phaser.Graphics redraws.
+     */
+    _buildInteriorProps(pop) {
+        this._clearInteriorProps();
+        if (!this._propLayer || !pop) return;
+        this._propLayer.setVisible(true);
+
+        for (const d of pop.doors || []) {
+            if (!d.operable) continue;
+            const span = Math.max(18, d.spanPx || Math.max(d.width, d.height));
+            const img = this.add.image(d.cx, d.cy, ATLAS_KEY, doorFrameName(d));
+            img.setOrigin(0.5, 0.5);
+            img.setDisplaySize(span, 15);
+            if (d.orient === 'v') img.setAngle(90);
+            if (d.state === 'open') {
+                img.setAlpha(0.36);
+            }
+            this._propLayer.add(img);
+            this._doorSprites.set(d.id, img);
+        }
+
+        for (const c of pop.containers || []) {
+            const img = this.add.image(c.x + 1, c.y + 1, ATLAS_KEY, containerFrameName(c));
+            img.setOrigin(0, 0);
+            img.setDisplaySize(Math.max(8, c.width - 2), Math.max(8, c.height - 2));
+            img.setTint(containerTint(c));
+            if (!c.solid) img.setAlpha(0.92);
+            if (c.state === 'empty') img.setAlpha(0.7);
+            this._propLayer.add(img);
+            this._containerSprites.set(c.id, img);
+        }
+    }
+
+    /** Baked per-room floor pattern (concrete / slate / checker / hardwood / tile / carpet). */
+    _drawFloorPattern(g, pattern, px, py, pw, ph, alt, tint, scale) {
+        switch (pattern) {
+            case 'checker': {
+                const step = scale;
+                let row = 0;
+                for (let y = py; y < py + ph; y += step, row++) {
+                    let col = 0;
+                    for (let x = px; x < px + pw; x += step, col++) {
+                        if ((row + col) % 2 === 0) {
+                            g.fillStyle(alt, 0.55);
+                            g.fillRect(x, y, Math.min(step, px + pw - x), Math.min(step, py + ph - y));
+                        }
+                    }
+                }
+                break;
+            }
+            case 'tile': {
+                g.lineStyle(1, alt, 0.6);
+                for (let x = px + scale; x < px + pw; x += scale) g.lineBetween(x, py, x, py + ph);
+                for (let y = py + scale; y < py + ph; y += scale) g.lineBetween(px, y, px + pw, y);
+                break;
+            }
+            case 'hardwood': {
+                const plank = Math.max(4, scale * 0.36);
+                g.lineStyle(1, alt, 0.55);
+                for (let y = py + plank; y < py + ph; y += plank) g.lineBetween(px, y, px + pw, y);
+                let row = 0;
+                for (let y = py; y < py + ph; y += plank, row++) {
+                    const offset = row % 2 ? scale * 0.9 : scale * 0.35;
+                    const y2 = Math.min(y + plank, py + ph);
+                    for (let x = px + offset; x < px + pw; x += scale * 1.8) g.lineBetween(x, y + 1, x, Math.max(y + 1, y2 - 1));
+                }
+                break;
+            }
+            case 'carpet': {
+                g.fillStyle(alt, 0.26);
+                g.fillRect(px + 2, py + 2, Math.max(2, pw - 4), Math.max(2, ph - 4));
+                g.lineStyle(1, tint, 0.35);
+                for (let y = py + 6; y < py + ph; y += 8) g.lineBetween(px + 3, y, px + pw - 3, y);
+                break;
+            }
+            case 'slate': {
+                const step = scale * 1.5;
+                g.lineStyle(1, alt, 0.5);
+                for (let x = px + step; x < px + pw; x += step) g.lineBetween(x, py, x, py + ph);
+                for (let y = py + step; y < py + ph; y += step) g.lineBetween(px, y, px + pw, y);
+                break;
+            }
+            case 'concrete':
+            default: {
+                const step = scale * 2;
+                g.lineStyle(1, alt, 0.35);
+                for (let x = px + step; x < px + pw; x += step) g.lineBetween(x, py, x, py + ph);
+                for (let y = py + step; y < py + ph; y += step) g.lineBetween(px, y, px + pw, y);
+                g.fillStyle(alt, 0.35);
+                for (let y = py + 7; y < py + ph; y += 17) {
+                    for (let x = px + 9; x < px + pw; x += 23) g.fillRect(x, y, 2, 2);
+                }
+                break;
+            }
+        }
+    }
+
+    _drawRug(g, rug) {
+        const { x, y, width: w, height: h } = rug;
+        g.fillStyle(0x000000, 0.25);
+        g.fillRect(x + 3, y + 4, w, h);
+        g.fillStyle(rug.color, 1);
+        g.fillRect(x, y, w, h);
+        g.lineStyle(3, rug.border, 0.95);
+        g.strokeRect(x + 1.5, y + 1.5, Math.max(2, w - 3), Math.max(2, h - 3));
+        g.lineStyle(1, rug.accent != null ? rug.accent : rug.border, 0.8);
+        g.strokeRect(x + 7, y + 7, Math.max(2, w - 14), Math.max(2, h - 14));
+        g.fillStyle(rug.border, 0.55);
+        for (let yy = y + 6; yy < y + h - 4; yy += 9) {
+            g.fillRect(x - 3, yy, 3, 4);
+            g.fillRect(x + w, yy, 3, 4);
+        }
+    }
+
+    _drawStain(g, d) {
+        g.fillStyle(d.color != null ? d.color : 0x1b1e24, 0.42);
+        g.fillEllipse(d.x + d.width / 2, d.y + d.height / 2, d.width * 0.78, d.height * 0.72);
+        g.fillStyle(0x000000, 0.22);
+        g.fillEllipse(d.x + d.width * 0.42, d.y + d.height * 0.56, d.width * 0.32, d.height * 0.28);
+    }
+
+    _drawPoster(g, p) {
+        g.fillStyle(0x000000, 0.35);
+        g.fillRect(p.x + 2, p.y + 2, p.width, p.height);
+        g.fillStyle(p.color, 1);
+        g.fillRect(p.x, p.y, p.width, p.height);
+        g.lineStyle(1.5, 0xf4e9d4, 0.7);
+        g.strokeRect(p.x + 1, p.y + 1, Math.max(2, p.width - 2), Math.max(2, p.height - 2));
+        g.fillStyle(p.accent != null ? p.accent : 0x1f2937, 0.85);
+        g.fillTriangle(
+            p.x + p.width * 0.15, p.y + p.height - 2,
+            p.x + p.width * 0.45, p.y + 2,
+            p.x + p.width * 0.62, p.y + p.height - 2
+        );
+    }
+
+    /** Static solid furniture silhouettes baked into the floor RenderTexture. */
+    _drawFurnitureSilhouette(g, f) {
+        const { x, y, width: w, height: h } = f;
+        const style = f.style || {};
+        const fill = style.fill != null ? style.fill : 0x5a4a3e;
+        const stroke = style.stroke != null ? style.stroke : 0x2e2620;
+        const accent = style.accent != null ? style.accent : 0x8a6d4f;
+
+        // soft drop shadow
+        g.fillStyle(0x000000, 0.3);
+        g.fillRoundedRect(x + 3, y + 4, w, h, 6);
+
+        switch (f.silhouette) {
+            case 'car': {
+                const horizontal = w >= h;
+                g.fillStyle(fill, 1);
+                g.fillRoundedRect(x, y, w, h, 12);
+                g.lineStyle(2, stroke, 1);
+                g.strokeRoundedRect(x, y, w, h, 12);
+                if (!horizontal) {
+                    g.fillStyle(0x141b26, 0.92);
+                    g.fillRoundedRect(x + w * 0.14, y + h * 0.26, w * 0.72, h * 0.44, 8);
+                    g.fillStyle(accent, 0.65);
+                    g.fillRect(x + w * 0.2, y + h * 0.21, w * 0.6, 7);
+                    g.fillRect(x + w * 0.2, y + h * 0.71, w * 0.6, 7);
+                    g.fillStyle(0x0c1018, 1);
+                    for (const wy of [y + h * 0.17, y + h * 0.72]) {
+                        g.fillRoundedRect(x - 5, wy, 8, 26, 3);
+                        g.fillRoundedRect(x + w - 3, wy, 8, 26, 3);
+                    }
+                    g.lineStyle(1.5, stroke, 0.9);
+                    g.lineBetween(x + w * 0.16, y + h * 0.82, x + w * 0.84, y + h * 0.82);
+                } else {
+                    g.fillStyle(0x141b26, 0.92);
+                    g.fillRoundedRect(x + w * 0.26, y + h * 0.14, w * 0.44, h * 0.72, 8);
+                    g.fillStyle(accent, 0.65);
+                    g.fillRect(x + w * 0.21, y + h * 0.2, 7, h * 0.6);
+                    g.fillRect(x + w * 0.71, y + h * 0.2, 7, h * 0.6);
+                    g.fillStyle(0x0c1018, 1);
+                    for (const wx of [x + w * 0.17, x + w * 0.72]) {
+                        g.fillRoundedRect(wx, y - 5, 26, 8, 3);
+                        g.fillRoundedRect(wx, y + h - 3, 26, 8, 3);
+                    }
+                    g.lineStyle(1.5, stroke, 0.9);
+                    g.lineBetween(x + w * 0.82, y + h * 0.16, x + w * 0.82, y + h * 0.84);
+                }
+                break;
+            }
+            case 'bed': {
+                g.fillStyle(fill, 1);
+                g.fillRoundedRect(x, y, w, h, 5);
+                g.lineStyle(2, stroke, 1);
+                g.strokeRoundedRect(x, y, w, h, 5);
+                if (h >= w) {
+                    g.fillStyle(0xd9d2c0, 0.9);
+                    g.fillRoundedRect(x + 6, y + 6, Math.max(2, w - 12), Math.min(22, h * 0.16), 4);
+                    g.fillStyle(accent, 0.5);
+                    g.fillRect(x + 3, y + h * 0.38, Math.max(2, w - 6), h * 0.34);
+                    g.lineStyle(1.5, stroke, 0.7);
+                    g.lineBetween(x + 3, y + h * 0.38, x + w - 3, y + h * 0.38);
+                } else {
+                    g.fillStyle(0xd9d2c0, 0.9);
+                    g.fillRoundedRect(x + 6, y + 6, Math.min(22, w * 0.16), Math.max(2, h - 12), 4);
+                    g.fillStyle(accent, 0.5);
+                    g.fillRect(x + w * 0.38, y + 3, w * 0.34, Math.max(2, h - 6));
+                    g.lineStyle(1.5, stroke, 0.7);
+                    g.lineBetween(x + w * 0.38, y + 3, x + w * 0.38, y + h - 3);
+                }
+                break;
+            }
+            case 'couch': {
+                g.fillStyle(fill, 1);
+                g.fillRoundedRect(x, y, w, h, 6);
+                g.lineStyle(2, stroke, 1);
+                g.strokeRoundedRect(x, y, w, h, 6);
+                g.fillStyle(accent, 0.55);
+                if (h >= w) {
+                    g.fillRect(x + 2, y + 4, w * 0.28, Math.max(2, h - 8));
+                    g.lineStyle(1.5, stroke, 0.8);
+                    for (let i = 1; i < 3; i++) {
+                        const yy = y + (h * i) / 3;
+                        g.lineBetween(x + w * 0.3, yy, x + w - 3, yy);
+                    }
+                } else {
+                    g.fillRect(x + 4, y + 2, Math.max(2, w - 8), h * 0.28);
+                    g.lineStyle(1.5, stroke, 0.8);
+                    for (let i = 1; i < 3; i++) {
+                        const xx = x + (w * i) / 3;
+                        g.lineBetween(xx, y + h * 0.3, xx, y + h - 3);
+                    }
+                }
+                break;
+            }
+            case 'counter':
+            case 'island': {
+                g.fillStyle(fill, 1);
+                g.fillRect(x, y, w, h);
+                g.lineStyle(2, stroke, 1);
+                g.strokeRect(x + 0.5, y + 0.5, Math.max(2, w - 1), Math.max(2, h - 1));
+                g.fillStyle(accent, 0.35);
+                g.fillRect(x + 3, y + 3, Math.max(2, w - 6), Math.max(2, h - 6));
+                g.lineStyle(1, stroke, 0.55);
+                const edge = Math.min(Math.max(w, h) * 0.4, 12);
+                if (h >= w) g.lineBetween(x + 3, y + edge, x + w - 3, y + edge);
+                else g.lineBetween(x + edge, y + 3, x + edge, y + h - 3);
+                break;
+            }
+            case 'table': {
+                g.fillStyle(fill, 1);
+                g.fillRoundedRect(x, y, w, h, 4);
+                g.lineStyle(2, stroke, 1);
+                g.strokeRoundedRect(x, y, w, h, 4);
+                g.lineStyle(1, accent, 0.55);
+                g.strokeRect(x + 4, y + 4, Math.max(2, w - 8), Math.max(2, h - 8));
+                break;
+            }
+            case 'bathtub': {
+                g.fillStyle(fill, 1);
+                g.fillRoundedRect(x, y, w, h, 8);
+                g.lineStyle(2, stroke, 1);
+                g.strokeRoundedRect(x, y, w, h, 8);
+                g.fillStyle(accent, 0.4);
+                g.fillRoundedRect(x + 5, y + 5, Math.max(2, w - 10), Math.max(2, h - 10), 6);
+                g.fillStyle(PAL.curb, 1);
+                g.fillCircle(x + w * 0.85, y + h * 0.5, 3);
+                break;
+            }
+            case 'toilet': {
+                g.fillStyle(fill, 1);
+                g.fillRoundedRect(x, y, w, Math.max(2, h * 0.34), 3);
+                g.lineStyle(1.5, stroke, 1);
+                g.strokeRoundedRect(x, y, w, Math.max(2, h * 0.34), 3);
+                g.fillStyle(fill, 1);
+                g.fillEllipse(x + w / 2, y + h * 0.66, w * 0.78, h * 0.56);
+                g.lineStyle(1.5, stroke, 1);
+                g.strokeEllipse(x + w / 2, y + h * 0.66, w * 0.78, h * 0.56);
+                break;
+            }
+            case 'workbench': {
+                g.fillStyle(fill, 1);
+                g.fillRect(x, y, w, h);
+                g.lineStyle(2, stroke, 1);
+                g.strokeRect(x + 0.5, y + 0.5, Math.max(2, w - 1), Math.max(2, h - 1));
+                g.fillStyle(accent, 0.5);
+                if (h >= w) g.fillRect(x + 3, y + 3, Math.max(2, w - 6), Math.min(10, h * 0.12));
+                else g.fillRect(x + 3, y + 3, Math.min(10, w * 0.12), Math.max(2, h - 6));
+                g.lineStyle(1, stroke, 0.6);
+                for (let i = 1; i < 3; i++) {
+                    if (h >= w) {
+                        const yy = y + (h * i) / 3;
+                        g.lineBetween(x + 3, yy, x + w - 3, yy);
+                    } else {
+                        const xx = x + (w * i) / 3;
+                        g.lineBetween(xx, y + 3, xx, y + h - 3);
+                    }
+                }
+                break;
+            }
+            case 'appliance': {
+                g.fillStyle(fill, 1);
+                g.fillRoundedRect(x, y, w, h, 4);
+                g.lineStyle(2, stroke, 1);
+                g.strokeRoundedRect(x, y, w, h, 4);
+                g.fillStyle(accent, 0.45);
+                const rr = Math.min(w, h) * 0.3;
+                g.fillCircle(x + w / 2, y + h / 2, rr);
+                g.lineStyle(1.5, stroke, 0.8);
+                g.strokeCircle(x + w / 2, y + h / 2, rr);
+                break;
+            }
+            default: {
+                g.fillStyle(fill, 1);
+                g.fillRect(x, y, w, h);
+                g.lineStyle(2, stroke, 1);
+                g.strokeRect(x + 0.5, y + 0.5, Math.max(2, w - 1), Math.max(2, h - 1));
+                g.lineStyle(1, accent, 0.5);
+                g.strokeRect(x + 4, y + 4, Math.max(2, w - 8), Math.max(2, h - 8));
+                break;
+            }
+        }
+    }
+
     _renderInterior() {
         if (this.overworldRT) this.overworldRT.setVisible(false);
         if (this._activeInteriorRT) {
@@ -986,6 +1598,7 @@ export class SuburbsScene extends Phaser.Scene {
         g.clear();
         this.fxGfx.clear();
         this.visionGfx.clear();
+        if (this.noiseGfx) this.noiseGfx.clear();
         this._clearLabels();
         this._lastFxDrawMs = -999;
         this._visionCache.mode = null;
@@ -995,6 +1608,9 @@ export class SuburbsScene extends Phaser.Scene {
         const H = geom.heightPx;
         const rtKey = `${this.house ? this.house.id : 'h'}:${this.floorNumber}`;
         const cachedRT = this._interiorRTCache.get(rtKey);
+        const pop = this._currentPopulation
+            || (this.house ? this._getFloorPopulation(this.house, this.floorNumber) : null);
+        this._currentPopulation = pop;
 
         // Room nameplates + portal labels (lightweight, always refreshed per floor)
         for (const room of geom.rooms) {
@@ -1058,15 +1674,24 @@ export class SuburbsScene extends Phaser.Scene {
             g.fillStyle(PAL.interiorVoid, 1);
             g.fillRect(0, 0, W, H);
 
-            // ---- room floor tints
+            const decor = (pop && pop.roomDecor) || [];
+            const floorByRoom = new Map();
+            for (const d of decor) if (d.kind === 'floor') floorByRoom.set(d.roomId, d);
+
+            // ---- room-specific floor tints + baked patterns (Room Archetypes)
             for (const room of geom.rooms) {
-                const tint = ROOM_TINTS[room.type] != null ? ROOM_TINTS[room.type] : 0x40444f;
+                const dec = floorByRoom.get(room.id);
+                const tint = dec
+                    ? dec.floorTint
+                    : (ROOM_TINTS[room.type] != null ? ROOM_TINTS[room.type] : 0x40444f);
+                const alt = dec && dec.floorAlt != null ? dec.floorAlt : tint;
+                const pattern = dec ? dec.pattern : null;
                 for (const [px, py, pw, ph] of room.partsPx) {
                     g.fillStyle(tint, 1);
                     g.fillRect(px, py, pw, ph);
-                    g.lineStyle(1, 0x000000, 0.28);
-                    g.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
-                    if (room.type === 'kitchen' || room.type === 'bathroom' || room.type === 'nook' || room.type === 'utility') {
+                    if (pattern) {
+                        this._drawFloorPattern(g, pattern, px, py, pw, ph, alt, tint, geom.scale);
+                    } else if (room.type === 'kitchen' || room.type === 'bathroom' || room.type === 'nook' || room.type === 'utility') {
                         g.lineStyle(1, 0xffffff, 0.045);
                         for (let x = px + geom.scale; x < px + pw; x += geom.scale) g.lineBetween(x, py, x, py + ph);
                         for (let y = py + geom.scale; y < py + ph; y += geom.scale) g.lineBetween(px, y, px + pw, y);
@@ -1074,7 +1699,19 @@ export class SuburbsScene extends Phaser.Scene {
                         g.lineStyle(1, 0x000000, 0.09);
                         for (let y = py + geom.scale * 1.5; y < py + ph; y += geom.scale * 1.5) g.lineBetween(px, y, px + pw, y);
                     }
+                    g.lineStyle(1, 0x000000, 0.28);
+                    g.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
                 }
+            }
+
+            // ---- baked decor: rugs → stains → wall posters (zero live Graphics)
+            for (const d of decor) if (d.kind === 'rug') this._drawRug(g, d);
+            for (const d of decor) if (d.kind === 'stain') this._drawStain(g, d);
+            for (const d of decor) if (d.kind === 'poster') this._drawPoster(g, d);
+
+            // ---- baked static furniture silhouettes (beds, couches, counters, garage car)
+            for (const f of (pop && pop.furnitureRects) || []) {
+                this._drawFurnitureSilhouette(g, f);
             }
 
             // ---- door thresholds (cut gaps already carved in walls)
@@ -1155,6 +1792,9 @@ export class SuburbsScene extends Phaser.Scene {
                 g.setVisible(false);
             }
         }
+
+        // ---- Layer 2: interactive containers + one-way door panels from the atlas
+        this._buildInteriorProps(pop);
 
         // ---- dusk overlay
         const og = this.overlayGfx;
@@ -1266,6 +1906,24 @@ export class SuburbsScene extends Phaser.Scene {
         vg.fillPoints([{ x, y }, ...vc.innerPts], true);
         vg.lineStyle(1, PAL.amber, 0.28);
         vg.strokePoints([{ x, y }, ...vc.outerPts], true);
+
+        // --- expanding noise pulse rings (BREAK IN / FORCED DOOR / safe crack)
+        // Hooks directly into the future enemy alert radius (pulse.radius px).
+        const nowMs = this._clock * 1000;
+        const activePulses = stepNoisePulses(this.noisePulses, nowMs);
+        const ng = this.noiseGfx;
+        if (ng) {
+            ng.clear();
+            for (const pulse of activePulses) {
+                const { t, r } = noisePulseRadius(pulse, nowMs);
+                const fade = Math.max(0, 1 - t);
+                if (r < 1) continue;
+                ng.lineStyle(3, pulse.color, 0.85 * fade);
+                ng.strokeCircle(pulse.x, pulse.y, r);
+                ng.lineStyle(1.5, PAL.amberHot, 0.5 * fade);
+                ng.strokeCircle(pulse.x, pulse.y, Math.max(1, r * 0.84));
+            }
+        }
 
         // --- nearby portal pulse
         const nearPortal = this.mode === 'overworld'

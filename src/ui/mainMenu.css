@@ -185,9 +185,7 @@
     align-items: center;
     justify-content: center;
     padding: calc(10px + var(--safe-top)) calc(10px + var(--safe-right)) calc(10px + var(--safe-bottom)) calc(10px + var(--safe-left));
-    background: rgba(4, 6, 9, 0.78);
-    backdrop-filter: blur(2px);
-    -webkit-backdrop-filter: blur(2px);
+    background: rgba(4, 6, 9, 0.88);
     pointer-events: auto;
 }
 

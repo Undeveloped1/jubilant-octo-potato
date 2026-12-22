@@ -50,6 +50,8 @@ export const PLAYER_RADIUS = 10;         // collision clearance radius (world pi
 export const WALL_THICKNESS_FT = 0.4;    // interior wall half-thickness anchor (ft)
 export const OVERWORLD_PORTAL_REACH = 78; // px from an exterior doorstep
 export const INTERIOR_PORTAL_REACH = 56;  // px from an interior portal stand point
+export const INTERIOR_DOOR_REACH = 46;    // px from either side of a one-way interior door
+export const INTERIOR_CONTAINER_REACH = 54; // px from a container's walkable access point
 
 const EPS = 1e-6;
 const LINE_EPS = 0.02;
@@ -484,6 +486,60 @@ export function findNearbyFloorPortal(geom, xPx, yPx, reach = INTERIOR_PORTAL_RE
     return best;
 }
 
+/** Distance from (x, y) to the closest walkable side of an interior door. */
+export function doorSideDistance(door, xPx, yPx) {
+    if (!door) return Infinity;
+    let best = Infinity;
+    if (Array.isArray(door.sides)) {
+        for (const s of door.sides) {
+            if (!s) continue;
+            const d = Math.hypot(xPx - s.x, yPx - s.y);
+            if (d < best) best = d;
+        }
+    }
+    if (!Number.isFinite(best)) best = Math.hypot(xPx - door.cx, yPx - door.cy);
+    return best;
+}
+
+/**
+ * Nearest closed/locked one-way interior door whose walkable side point is
+ * within `reach` of (xPx, yPx). Returns `{ door, dist }` or null.
+ */
+export function findNearbyInteriorDoor(population, xPx, yPx, reach = INTERIOR_DOOR_REACH) {
+    if (!population || !Array.isArray(population.doors)) return null;
+    let best = null;
+    let bestD = Infinity;
+    for (const door of population.doors) {
+        if (!door || !door.operable || door.state === 'open') continue;
+        const dist = doorSideDistance(door, xPx, yPx);
+        if (dist <= reach && dist < bestD) {
+            bestD = dist;
+            best = { door, dist };
+        }
+    }
+    return best;
+}
+
+/**
+ * Nearest searchable container (with loot left) whose access point is within
+ * `reach` of (xPx, yPx). Returns `{ container, dist }` or null.
+ */
+export function findNearbyContainer(population, xPx, yPx, reach = INTERIOR_CONTAINER_REACH) {
+    if (!population || !Array.isArray(population.containers)) return null;
+    let best = null;
+    let bestD = Infinity;
+    for (const container of population.containers) {
+        if (!container || container.state === 'empty') continue;
+        if (!container.access) continue;
+        const dist = Math.hypot(xPx - container.access.x, yPx - container.access.y);
+        if (dist <= reach && dist < bestD) {
+            bestD = dist;
+            best = { container, dist };
+        }
+    }
+    return best;
+}
+
 /**
  * Where the player lands on the overworld after stepping out of a house door:
  * just outside the footprint edge that hosts that door.
@@ -548,6 +604,9 @@ export default {
     moveOnOverworld,
     findNearbyOverworldPortal,
     findNearbyFloorPortal,
+    findNearbyInteriorDoor,
+    findNearbyContainer,
+    doorSideDistance,
     exteriorExitPoint,
     findExteriorExitPoint,
 };

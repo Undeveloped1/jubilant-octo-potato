@@ -21,13 +21,12 @@ export function createSuburbsHud(opts = {}) {
     el.innerHTML = `
         <header class="sh-strip">
             <div class="sh-loc">
-                <span class="sh-kicker" data-ref="kicker">SUBURBS WALKTHROUGH · ARCHITECTURE PASS</span>
+                <span class="sh-kicker" data-ref="kicker">SUBURBS WALKTHROUGH · H1 SLICE</span>
                 <span class="sh-title" data-ref="title">SUBURBS CUL-DE-SAC</span>
                 <span class="sh-sub" data-ref="sub">OVERWORLD · START X</span>
             </div>
             <div class="sh-right">
                 <span class="sh-prompt" data-ref="prompt" aria-live="polite"></span>
-                <button type="button" class="sh-btn" data-ref="menu">MENU</button>
             </div>
         </header>
         <div class="sh-perf" data-ref="perf"></div>
@@ -36,7 +35,7 @@ export function createSuburbsHud(opts = {}) {
             <div class="sh-pause-card">
                 <span class="sh-kicker">SUBURBS WALKTHROUGH</span>
                 <h2>PAUSED</h2>
-                <p>No enemies. No loot. Architecture pass.</p>
+                <p>No enemies. Open doors. Search containers. Watch noise.</p>
                 <div class="sh-pause-actions">
                     <button type="button" class="sh-btn sh-btn--primary" data-ref="resume">RESUME</button>
                     <button type="button" class="sh-btn" data-ref="pauseMenu">MAIN MENU</button>
