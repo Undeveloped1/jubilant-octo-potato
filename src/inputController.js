@@ -222,6 +222,16 @@ export class InputController {
         }
     }
 
+    /**
+     * Show/hide the touch RELOAD button (hidden when the player has no firearm
+     * equipped, and in scenes without weapons such as the Suburbs walkthrough).
+     */
+    setReloadVisible(visible) {
+        if (this.touchControls && typeof this.touchControls.setReloadVisible === 'function') {
+            this.touchControls.setReloadVisible(!!visible);
+        }
+    }
+
     getAimAngle() {
         return this.frame.aimAngle;
     }

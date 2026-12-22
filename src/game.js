@@ -124,6 +124,7 @@ import {
 import { InputController } from './inputController.js';
 import { createMainMenu } from './ui/mainMenu.js';
 import { createRaidHud, formatAmmo } from './ui/raidHud.js';
+import { createInteractPrompt } from './ui/interactPrompt.js';
 import { createHideoutRadio, mapLegacyTab } from './ui/hideoutRadio.js';
 import { SuburbsScene } from './levels/suburbsScene.js';
 import {
@@ -8627,6 +8628,12 @@ class GameScene extends Phaser.Scene {
         });
         if (this.raidHud) this.raidHud.setVisible(false);
 
+        // Contextual Interact Popup Pill (replaces stationary USE touch button)
+        this.interactPrompt = createInteractPrompt({
+            onTrigger: () => { if (this.inputController) this.inputController.queueAction('interact'); },
+        });
+        this._reloadBtnVisible = null;
+
         // Laser sight graphics (for weapon mod) — world space
         this.laserGraphics = this.add.graphics().setDepth(50);
         withUiLayer(this, () => {
@@ -9057,6 +9064,10 @@ class GameScene extends Phaser.Scene {
         if (this.raidHud) {
             this.raidHud.destroy();
             this.raidHud = null;
+        }
+        if (this.interactPrompt) {
+            this.interactPrompt.destroy();
+            this.interactPrompt = null;
         }
         // Clean up graphics objects to prevent errors during transition
         this._duskPulseTween = null;
@@ -12548,6 +12559,9 @@ class GameScene extends Phaser.Scene {
         // Sample unified input once per frame (keyboard + mouse + touch)
         const input = this.inputController ? this.inputController.update() : null;
         this.inputState = input;
+
+        // Contextual interact popup + RELOAD visibility (hidden while paused/inventory)
+        this._syncInteractPrompt();
         
         // Door delay (both arms broken): complete after 1.5s — run every frame so delay always applies
         if (this.doorPending && this.time.now - this.doorPending.start >= 1500) {
@@ -14355,6 +14369,127 @@ class GameScene extends Phaser.Scene {
         this.time.delayedCall(CONFIG.TIMINGS.DEATH_RESTART, () => {
             this.scene.start('HideoutScene', { stats: this.playerStats });
         });
+    }
+
+    /**
+     * Nearest interactable descriptor for the Contextual Interact Popup Pill.
+     * Priority mirrors the F-key handler: doors → switches/debris → exit door →
+     * crates (SEARCH) → bodies (LOOT) → ground pickups/mags (PICK UP).
+     * Returns null whenever nothing interactable is in range.
+     */
+    getInteractTarget() {
+        const p = this.player;
+        if (!p || !p.active) return null;
+        const D = CONFIG.DISTANCES;
+        const range = (x, y, r) => Phaser.Math.Distance.Between(p.x, p.y, x, y) < r;
+
+        // Room transition doors
+        if (this.roomGrid && this.roomDoors) {
+            for (const roomDoor of this.roomDoors) {
+                if (range(roomDoor.x, roomDoor.y, D.DOOR)) {
+                    return { kind: 'door', action: 'open', label: 'DOOR' };
+                }
+            }
+        }
+        // Risk room door + exit door
+        if (this.riskDoor && !this.inRiskRoom && range(this.riskDoor.x, this.riskDoor.y, D.DOOR)) {
+            return { kind: 'door', action: 'open', label: 'RISK ROOM DOOR' };
+        }
+        if (this.inRiskRoom && this.riskRoomExitDoor && range(this.riskRoomExitDoor.x, this.riskRoomExitDoor.y, D.DOOR)) {
+            return { kind: 'door', action: 'open', label: 'RISK ROOM EXIT' };
+        }
+        // Level 2 burning debris
+        if (this.currentLevel === 2 && this.debrisBlock && this.debrisBlock.active
+            && range(this.debrisBlock.x, this.debrisBlock.y, D.DEBRIS)) {
+            return { kind: 'switch', label: 'DEBRIS' };
+        }
+        // Extraction switches (boss levels 5 & 7)
+        if (this.currentLevel === 5 || this.currentLevel === 7) {
+            const s = this.switches && this.switches.getFirstAlive();
+            if (s && range(s.x, s.y, D.INTERACT)) {
+                return { kind: 'switch', label: 'EXTRACTION SWITCH' };
+            }
+        }
+        // Level exit door (exit room only when using the room grid; level 7 is switch-only)
+        let exitAllowed = this.currentLevel !== 7;
+        if (exitAllowed && this.roomGrid) {
+            const currentRoom = this.roomGrid.rooms && this.roomGrid.rooms[this.roomGrid.currentRoom];
+            exitAllowed = !!(currentRoom && currentRoom.isExit);
+        }
+        if (exitAllowed && this.door && this.door.active && this.door.x >= 0
+            && range(this.door.x, this.door.y, D.DOOR)) {
+            return { kind: 'exit', label: 'NEXT LEVEL' };
+        }
+
+        // Lootable crates / containers
+        if (this.crates) {
+            let best = null;
+            let bestD = D.INTERACT;
+            for (const c of this.crates.getChildren()) {
+                if (!c.active) continue;
+                const d = Phaser.Math.Distance.Between(p.x, p.y, c.x, c.y);
+                if (d < bestD) { best = c; bestD = d; }
+            }
+            if (best) return { kind: 'container', label: 'CRATE' };
+        }
+
+        // Lootable bodies
+        if (this.skulls) {
+            let best = null;
+            let bestD = D.INTERACT;
+            for (const s of this.skulls.getChildren()) {
+                if (!s.active) continue;
+                const d = Phaser.Math.Distance.Between(p.x, p.y, s.x, s.y);
+                if (d < bestD) { best = s; bestD = d; }
+            }
+            if (best) return { kind: 'body', label: 'BODY' };
+        }
+
+        // Ground pickups / dropped mags (F-pickup drops and auto-pickup sprites)
+        for (const group of [this.droppedInventoryItems, this.pickups]) {
+            if (!group) continue;
+            let best = null;
+            let bestD = D.INTERACT;
+            for (const item of group.getChildren()) {
+                if (!item.active) continue;
+                const d = Phaser.Math.Distance.Between(p.x, p.y, item.x, item.y);
+                if (d < bestD) { best = item; bestD = d; }
+            }
+            if (best) return { kind: 'pickup', label: this._pickupLabel(best.getData ? best.getData('type') : null) };
+        }
+
+        return null;
+    }
+
+    _pickupLabel(type) {
+        const id = (type && typeof type === 'object') ? type.itemId : type;
+        if (!id) return 'ITEM';
+        try {
+            const cfg = getInventoryItemConfig(id);
+            if (cfg && (cfg.label || cfg.name)) return String(cfg.label || cfg.name).toUpperCase();
+        } catch (e) { /* fall through to id */ }
+        return String(id).replace(/^mag_/, '').replace(/_/g, ' ').toUpperCase() || 'ITEM';
+    }
+
+    _syncInteractPrompt() {
+        if (this.interactPrompt) {
+            const blocked = this.isPaused || this.isInventoryOpen || this.isTransitioning
+                || !this.player || !this.player.active;
+            if (blocked) this.interactPrompt.hide();
+            else this.interactPrompt.setTarget(this.getInteractTarget());
+        }
+        // Touch RELOAD pill only exists when a firearm is actually slotted.
+        if (this.inputController && typeof this.inputController.setReloadVisible === 'function') {
+            let hasFirearm = false;
+            try {
+                const slotted = this.getSlottedWeaponList();
+                hasFirearm = !!(slotted && slotted.length);
+            } catch (e) { hasFirearm = false; }
+            if (hasFirearm !== this._reloadBtnVisible) {
+                this._reloadBtnVisible = hasFirearm;
+                this.inputController.setReloadVisible(hasFirearm);
+            }
+        }
     }
 
     tryInteract() {

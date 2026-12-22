@@ -233,21 +233,12 @@
     border-color: var(--tc-amber);
 }
 
-.tc-btn-interact {
-    width: 60px;
-    height: 60px;
-    min-width: 60px;
-    min-height: 60px;
+/* Bottom-right stays minimal: DODGE in the corner, RELOAD beside it when armed. */
+.tc-btn-dodge {
+    width: 58px;
+    height: 58px;
     right: calc(16px + env(safe-area-inset-right, 0px));
     bottom: calc(16px + env(safe-area-inset-bottom, 0px));
-    border-color: rgba(226, 164, 71, 0.8);
-}
-
-.tc-btn-dodge {
-    width: 54px;
-    height: 54px;
-    right: calc(16px + env(safe-area-inset-right, 0px));
-    bottom: calc(84px + env(safe-area-inset-bottom, 0px));
     border-color: rgba(111, 143, 92, 0.75);
 }
 
@@ -259,9 +250,13 @@
 .tc-btn-reload {
     width: 54px;
     height: 54px;
-    right: calc(84px + env(safe-area-inset-right, 0px));
-    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    right: calc(86px + env(safe-area-inset-right, 0px));
+    bottom: calc(18px + env(safe-area-inset-bottom, 0px));
     font-size: 11px;
+}
+
+.tc-btn[hidden] {
+    display: none;
 }
 
 /* Compact landscape phones: keep targets >= 56px, tuck slightly tighter */

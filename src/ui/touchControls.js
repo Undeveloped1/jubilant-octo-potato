@@ -185,7 +185,7 @@ class TouchButton {
  *   onMove?: (x:number, y:number, magnitude:number) => void,
  *   onAim?: (x:number, y:number, magnitude:number, active:boolean) => void,
  *   onFire?: (held:boolean) => void,
- *   onAction?: (action:'reload'|'dodge'|'interact') => void
+ *   onAction?: (action:'reload'|'dodge'|'toggleInventory'|'pause') => void
  * }} handlers
  */
 export function createTouchControls(handlers = {}) {
@@ -219,7 +219,6 @@ export function createTouchControls(handlers = {}) {
             <button type="button" class="tc-pill tc-btn-pause" data-action="pause">PAUSE</button>
         </div>
         <div class="tc-buttons">
-            <button type="button" class="tc-btn tc-btn-interact" data-action="interact">USE</button>
             <button type="button" class="tc-btn tc-btn-dodge" data-action="dodge">DODGE</button>
             <button type="button" class="tc-btn tc-btn-reload" data-action="reload">RELOAD</button>
         </div>
@@ -248,7 +247,6 @@ export function createTouchControls(handlers = {}) {
     [
         ['reload', '.tc-btn-reload'],
         ['dodge', '.tc-btn-dodge'],
-        ['interact', '.tc-btn-interact'],
         ['toggleInventory', '.tc-btn-inventory'],
         ['pause', '.tc-btn-pause']
     ].forEach(([action, sel]) => {
@@ -268,8 +266,16 @@ export function createTouchControls(handlers = {}) {
     root.addEventListener('touchmove', prevent, { passive: false });
     cleanup.push(() => root.remove());
 
+    const reloadBtnEl = root.querySelector('.tc-btn-reload');
+    function setReloadVisible(visible) {
+        if (!reloadBtnEl) return;
+        if (visible) reloadBtnEl.removeAttribute('hidden');
+        else reloadBtnEl.setAttribute('hidden', '');
+    }
+
     return {
         root,
+        setReloadVisible,
         destroy() {
             cleanup.forEach((fn) => { try { fn(); } catch (e) { /* ignore */ } });
             cleanup.length = 0;

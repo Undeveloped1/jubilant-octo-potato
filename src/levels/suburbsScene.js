@@ -13,8 +13,9 @@
  *     to the exact doorstep that matches a house exit.
  *   • Unified InputController: left stick move, right Aim-and-Release stick
  *     sweeping the two-layer raycast vision cone (occluded by walls, trees,
- *     hedges, houses and vehicles), USE button + PACK / PAUSE pills. Desktop
- *     WASD + mouse + F work identically.
+ *     hedges, houses and vehicles), Contextual Interact Popup Pill (verb +
+ *     target at bottom-center, only when near an interactable) + PACK / PAUSE
+ *     pills. Desktop WASD + mouse + F work identically.
  *   • STRICTLY ZERO enemies and ZERO loot spawns in this architecture pass.
  *
  * Note: this module imports Phaser, so the pure geometry lives in
@@ -50,6 +51,7 @@ import {
 import { computeVisionPolygon, DUSK_VISION } from '../vision.js';
 import { createInputController } from '../inputController.js';
 import { createSuburbsHud } from '../ui/suburbsHud.js';
+import { createInteractPrompt } from '../ui/interactPrompt.js';
 
 /* ------------------------------------------------------------------------- *\
  * Tuning
@@ -166,6 +168,15 @@ export class SuburbsScene extends Phaser.Scene {
             getPlayer: () => this.pos,
         });
         this.inputController._lastAimAngle = this.aimAngle;
+        // No firearms in the walkthrough — keep the RELOAD pill hidden.
+        this.inputController.setReloadVisible(false);
+
+        /* ---------- contextual interact popup (replaces stationary USE) ---------- */
+        this.interactPrompt = createInteractPrompt({
+            onTrigger: () => {
+                if (this.inputController) this.inputController.queueAction('interact');
+            },
+        });
 
         /* ---------- initial render ---------- */
         this._renderOverworld();
@@ -180,6 +191,10 @@ export class SuburbsScene extends Phaser.Scene {
         if (this.inputController) {
             this.inputController.destroy();
             this.inputController = null;
+        }
+        if (this.interactPrompt) {
+            this.interactPrompt.destroy();
+            this.interactPrompt = null;
         }
         if (this.hud) {
             this.hud.destroy();
@@ -267,25 +282,42 @@ export class SuburbsScene extends Phaser.Scene {
     }
 
     /* --------------------------------------------------------------------- *\
-     * Interaction (USE): enter house / stairs / exit
+     * Interaction (interact): enter house / stairs / exit
      * --------------------------------------------------------------------- */
 
-    _currentPrompt() {
-        if (this.transitioning) return '';
+    /**
+     * Descriptor for the Contextual Interact Popup Pill — null when nothing is
+     * in range. Overworld doors → OPEN/ENTER, stairs → GO UPSTAIRS/DOWNSTAIRS,
+     * exterior exits → EXIT · SUBURBS.
+     */
+    _currentInteractTarget() {
+        if (this.transitioning) return null;
         if (this.mode === 'overworld') {
             const portal = findNearbyOverworldPortal(this.pos.x, this.pos.y);
-            if (!portal) return '';
-            const label = portal.exit === 'garage' ? 'GARAGE DOOR' : portal.exit === 'back' ? 'BACK DOOR' : 'FRONT DOOR';
-            return `USE · ENTER ${portal.house} ${label}`;
+            if (!portal) return null;
+            if (portal.exit === 'garage') {
+                return { kind: 'door', action: 'enter', label: `${portal.house} GARAGE` };
+            }
+            if (portal.exit === 'back') {
+                return { kind: 'door', action: 'open', label: `${portal.house} BACK DOOR` };
+            }
+            return { kind: 'door', action: 'open', label: `${portal.house} FRONT DOOR` };
         }
         const p = findNearbyFloorPortal(this.geom, this.pos.x, this.pos.y);
-        if (!p) return '';
+        if (!p) return null;
         if (p.kind === 'stairs') {
-            const dir = p.direction === 'down' ? 'DOWN' : 'UP';
-            return `USE · STAIRS ${dir} TO ${p.target.floor}F`;
+            return { kind: 'stairs', direction: p.direction === 'down' ? 'down' : 'up' };
         }
-        const exitDoor = p.exit === 'garage' ? 'GARAGE DOOR' : p.exit === 'back' ? 'BACK DOOR' : 'FRONT DOOR';
-        return `USE · EXIT ${exitDoor} TO CUL-DE-SAC`;
+        return { kind: 'exit', label: 'SUBURBS' };
+    }
+
+    _syncInteractPrompt() {
+        if (!this.interactPrompt) return;
+        if (this.paused || this.transitioning) {
+            this.interactPrompt.hide();
+            return;
+        }
+        this.interactPrompt.setTarget(this._currentInteractTarget());
     }
 
     _handleInteract() {
@@ -440,20 +472,19 @@ export class SuburbsScene extends Phaser.Scene {
 
     _updateHud() {
         if (!this.hud) return;
-        const prompt = this.paused ? '' : this._currentPrompt();
+        this._syncInteractPrompt();
         if (this.mode === 'overworld') {
             const near = findNearbyOverworldPortal(this.pos.x, this.pos.y);
             const sub = near
                 ? `${near.house} · ${near.exit.toUpperCase()} DOOR · ${near.template.toUpperCase()}`
                 : 'OVERWORLD · START X · NO ENEMIES · NO LOOT';
-            this.hud.update({ title: 'SUBURBS CUL-DE-SAC', sub, prompt });
+            this.hud.update({ title: 'SUBURBS CUL-DE-SAC', sub });
         } else {
             const room = roomAtPixel(this.geom, this.pos.x, this.pos.y);
             const roomLabel = room ? room.label.toUpperCase() : 'HALL';
             this.hud.update({
                 title: `${this.house.id} · ${this.floorNumber}F · ${roomLabel}`,
                 sub: `${shortHouseName(this.house.name).toUpperCase()} · ${String(this.geom.label || `Floor ${this.floorNumber}`).toUpperCase()}${this.house.mirrored ? ' · MIRRORED' : ''}`,
-                prompt,
             });
         }
     }
