@@ -43,23 +43,28 @@ You wake up at the mouth of a quiet, isolated suburban cul-de-sac surrounded by 
 
 ---
 
-## 3. The 9 Houses ("Little Boxes Made of Ticky-Tacky")
+## 3. The 9 Houses ("Little Boxes Made of Ticky-Tacky" — Allen Edwin Homes)
 
-All 9 houses share a believable suburban tract-home footprint (**Allen Edwin Homes** style — 2–3 real floor-plan templates, flipped/mirrored so exteriors feel cohesive while interiors, inhabitants, damage, and loot differ).
+All 9 houses use real **Allen Edwin Homes** yuppie-suburb tract-home templates (flipped/mirrored across lots, attached **2-car garages**, most **2-story** with walkable 1F ↔ 2F stairs). **Build Phase 1 = architecture & traversal ONLY (zero enemies, zero loot)** so we can walk the neighborhood and place POIs/loot/threats deliberately.
 
-*Note: Exact room-by-room blueprints will be authored against real Allen Edwin floor plans in the next pass.*
+### Locked Floor-Plan Templates
+- **`integrity_1250` (1,252 sq ft Starter Ranch — 1F + 2-Car Garage):** Front porch → Foyer → open Great Room + Kitchen + Nook (back sliding door); 2-Car Garage → Mudroom → Kitchen; L-Hallway → Bed 2, Bath, Primary Bed + WIC.
+- **`integrity_1605` (1,603 sq ft Mid-Suburb Ranch — 1F + 2-Car Garage):** Covered porch → Foyer → Central Spine Hall 1 splitting Left Wing (Primary Suite + Bath + WIC, Bed 2 & 3 + Shared Bath) from Right Wing (Great Room + Kitchen + Pantry + Mudroom/Laundry + 2-Car Garage).
+- **`integrity_1520` (1,516 sq ft 2-Story Yuppie Colonial — 1F + 2F + 2-Car Garage):**
+  - **1F:** Covered Porch → Foyer (Coat Closet) → Central Stairs; Left: Great Room → Kitchen → Nook (back door); Right: Pantry → Mudroom → Powder Room → huge 2-Car Garage.
+  - **2F:** East Stairs Landing → horizontal central Hall 1 → North: Bed 2 (NW), Laundry alcove (N), Bed 3 (NE); South: Shared Bath 2 (W), Primary Bedroom (SW) → Walk-In Closet (SE).
 
-| Plot | Position | Tier / Role | Access & Key Contents |
+| Plot | Position | Template (Floors) | Planned Role (Phase 2 POIs) |
 |---|---|---|---|
-| **H1** | Bottom-left stem | Intro / Basic | Unlocked. Starter neighbor house; basic meds/food, **Extinguisher #1** candidate (kitchen/garage). |
-| **H9** | Bottom-right stem | Intro / Basic | Unlocked. Driveway minivan/yard breadcrumb (fallen neighbor with **Flashlight + small Starter Daypack**). Garage has early scrap + melee/pistol ammo. |
-| **H2** | Lower-mid-left shoulder | Mid / Tactical | Behind left curb car. Teaches door-peeking + sound flags. Garage has tools/scrap. |
-| **H8** | Lower-mid-right shoulder | Mid / Tactical | Behind right curb car. Locked garage or back door (key/crowbar nearby); holds **Tactical Headset** (teaches sound-flag upgrade organically). |
-| **H3** | Upper-mid-left bulb | Mid / Gated | Locked front, enterable via backyard/garage. **Extinguisher #2** candidate + weapon/mag loot. |
-| **H7** | Upper-mid-right bulb | Wrecked / Yard | Struck by plane debris — house caved/burning, but **detached garage + backyard shed** are lootable (high scrap/tool value). |
-| **H4** | Top-left corner | Mid / Inhabited | Tighter room clearing, higher walker density, meds/ammo cache. |
-| **H6** | Top-right corner | Wrecked / Porch | Debris-damaged porch + open garage bay (quick high-tension grab, no full house crawl). |
-| **H5** | Top-center bulb | **Anchor / Risk House** | Largest/most dangerous house at the crown of the cul-de-sac (walker pack or first leaper). Holds **Extinguisher #3** AND the **first Radio Frequency / Caravan Note** (diegetically unlocks Joe's Radio Desk). |
+| **H1** | Bottom-left stem | `integrity_1250` (1F + garage) | Intro starter house; unlocked; Extinguisher #1 candidate. |
+| **H9** | Bottom-right stem | `integrity_1250` mirrored (1F + garage) | Intro house; driveway minivan + fallen neighbor (lit flashlight + small daypack). |
+| **H2** | Lower-mid-left shoulder | `integrity_1520` (2F + garage) | Behind left curb car; teaches door-peeking, stairs, sound flags. |
+| **H8** | Lower-mid-right shoulder | `integrity_1520` mirrored (2F + garage) | Behind right curb car; Tactical Headset candidate. |
+| **H3** | Upper-mid-left bulb | `integrity_1605` (1F + garage) | Central spine hallway; Extinguisher #2 candidate. |
+| **H7** | Upper-mid-right bulb | `integrity_1520` (2F + garage, debris-damaged) | Plane debris hit; high-value garage + yard shed. |
+| **H4** | Top-left corner | `integrity_1520` mirrored (2F + garage) | Tight 2-story clearing; meds/scrap cache. |
+| **H6** | Top-right corner | `integrity_1605` mirrored (1F + garage, damaged) | Quick garage/porch grab. |
+| **H5** | Top-center bulb | **`integrity_1520` (2F + garage — Anchor)** | Crown house; Extinguisher #3 + first Radio Contact lead + RE2 firearm breadcrumb. |
 
 ---
 
