@@ -116,6 +116,12 @@ import {
   createHideoutInvCtx,
   ensureInvCtx,
 } from './invUiContext.js';
+import {
+  installFixedStageCamera,
+  installGameStage,
+  withUiLayer,
+} from './viewport.js';
+import { InputController } from './inputController.js';
 
 /** URL smoke tests: ?smoke=magPickup boots straight into a raid ready to validate mag stow. */
 function getSmokeTestFromUrl() {
@@ -899,6 +905,7 @@ class MainMenuScene extends Phaser.Scene {
     constructor() { super('MainMenuScene'); }
     
     create() {
+        installFixedStageCamera(this);
         // One-click smoke: /?smoke=magPickup → empty room, pistol loaded, spare mag on floor
         if (getSmokeTestFromUrl() === 'magPickup') {
             const persistent = loadPersistent();
@@ -2346,6 +2353,7 @@ class HideoutScene extends Phaser.Scene {
     constructor() { super('HideoutScene'); }
     
     create(data) {
+        installFixedStageCamera(this);
         // Clean up any lingering references from previous scene
         this.mapNodes = null;
         this.mapElements = null;
@@ -7305,6 +7313,15 @@ class GameScene extends Phaser.Scene {
     }
     
     create(data = {}) {
+        // Responsive viewport: world camera covers the screen; legacy HUD runs
+        // on a fitted HUD camera. Inventory-only mode is a fixed-stage UI scene.
+        const isInventoryOnly = !!(data && data.inventoryOnly);
+        installGameStage(this, { inventoryOnly: isInventoryOnly });
+        if (!isInventoryOnly && this.physics && this.physics.world) {
+            // Keep the arcade world locked to the 800x600 room design space even
+            // though the Phaser canvas itself is now viewport-sized.
+            this.physics.world.setBounds(0, 0, 800, 600);
+        }
         // Inventory-only mode: loadout screen from Hideout (same inventory as in-raid; can add stash panel)
         if (data.inventoryOnly && data.stats) {
             this.playerStats = data.stats;
@@ -7796,20 +7813,24 @@ class GameScene extends Phaser.Scene {
         this.gameSettings = loadSettings();
 
         // UI elements needed by spawnLevelEntities (must be created before)
-        this.uiGraphics = this.add.graphics().setDepth(100);
-        this.uiText = this.add.text(10, 65, '', { font: '16px Arial', fill: '#fff' }).setDepth(100);
-        // Phase 7 — extraction pressure (top center); big raid countdown below it
-        this.extractHudText = this.add.text(400, 6, '', {
-            font: '15px Arial', fill: '#cccccc', fontStyle: 'bold'
-        }).setOrigin(0.5, 0).setDepth(100).setScrollFactor(0);
-        this.raidTimerText = this.add.text(400, 28, '8:00', {
-            font: '36px Arial', fill: '#00ff00', fontStyle: 'bold'
-        }).setOrigin(0.5, 0).setDepth(100).setScrollFactor(0);
-        this.bossBar = this.add.graphics().setDepth(150).setVisible(false);
-        
-        // Laser sight graphics (for weapon mod)
+        withUiLayer(this, () => {
+            this.uiGraphics = this.add.graphics().setDepth(100);
+            this.uiText = this.add.text(10, 65, '', { font: '16px Arial', fill: '#fff' }).setDepth(100);
+            // Phase 7 — extraction pressure (top center); big raid countdown below it
+            this.extractHudText = this.add.text(400, 6, '', {
+                font: '15px Arial', fill: '#cccccc', fontStyle: 'bold'
+            }).setOrigin(0.5, 0).setDepth(100).setScrollFactor(0);
+            this.raidTimerText = this.add.text(400, 28, '8:00', {
+                font: '36px Arial', fill: '#00ff00', fontStyle: 'bold'
+            }).setOrigin(0.5, 0).setDepth(100).setScrollFactor(0);
+            this.bossBar = this.add.graphics().setDepth(150).setVisible(false);
+        });
+
+        // Laser sight graphics (for weapon mod) — world space
         this.laserGraphics = this.add.graphics().setDepth(50);
-        this.bossText = this.add.text(400, 25, "BOSS", { fontSize: '20px', fill: '#fff' }).setOrigin(0.5).setDepth(200).setVisible(false);
+        withUiLayer(this, () => {
+            this.bossText = this.add.text(400, 25, "BOSS", { fontSize: '20px', fill: '#fff' }).setOrigin(0.5).setDepth(200).setVisible(false);
+        });
 
         // Initialize room system variables
         this.roomGrid = null;
@@ -8080,34 +8101,17 @@ class GameScene extends Phaser.Scene {
             this.onPlayerSearchNoise(this.player.x, this.player.y);
         });
 
-        // Input
-        this.cursors = this.input.keyboard.createCursorKeys();
-        this.wasd = this.input.keyboard.addKeys('W,A,S,D,SHIFT');
-        this.keys = this.input.keyboard.addKeys({
-            interact: Phaser.Input.Keyboard.KeyCodes.F,
-            space: Phaser.Input.Keyboard.KeyCodes.SPACE,
-            esc: Phaser.Input.Keyboard.KeyCodes.ESC,
-            melee: Phaser.Input.Keyboard.KeyCodes.E,
-            switch: Phaser.Input.Keyboard.KeyCodes.Q,
-            inv: Phaser.Input.Keyboard.KeyCodes.I,
-            tab: Phaser.Input.Keyboard.KeyCodes.TAB,
-            nvg: Phaser.Input.Keyboard.KeyCodes.N,
-            reload: Phaser.Input.Keyboard.KeyCodes.R,
-            grenade: Phaser.Input.Keyboard.KeyCodes.G,
-            consumable1: Phaser.Input.Keyboard.KeyCodes.ONE,
-            consumable2: Phaser.Input.Keyboard.KeyCodes.TWO,
-            consumable3: Phaser.Input.Keyboard.KeyCodes.THREE,
-            laser: Phaser.Input.Keyboard.KeyCodes.L,
-            flashlight: Phaser.Input.Keyboard.KeyCodes.T,
-            crouch: Phaser.Input.Keyboard.KeyCodes.C,
-            visionDebug: Phaser.Input.Keyboard.KeyCodes.V,
-            damageLog: Phaser.Input.Keyboard.KeyCodes.BACKTICK
-        });
-        
+        // Input: keyboard + mouse + touch twin-stick all funnel through InputController
+        this.inputController = new InputController(this, { getPlayer: () => this.player });
+        this.inputState = this.inputController.getState();
+        if (this._applyGameViewport) this._applyGameViewport(); // start camera follow now that player exists
+
         this.damageLog = [];
         this.damageLogVisible = true;
-        this.damageLogBg = this.add.rectangle(515, 455, 235, 145, 0x000000, 0.5).setOrigin(0, 0).setDepth(149).setScrollFactor(0).setVisible(true);
-        this.damageLogText = this.add.text(522, 592, '', { fontSize: '11px', fill: '#dddddd', align: 'left' }).setOrigin(0, 1).setDepth(150).setScrollFactor(0).setVisible(true);
+        withUiLayer(this, () => {
+            this.damageLogBg = this.add.rectangle(515, 455, 235, 145, 0x000000, 0.5).setOrigin(0, 0).setDepth(149).setScrollFactor(0).setVisible(true);
+            this.damageLogText = this.add.text(522, 592, '', { fontSize: '11px', fill: '#dddddd', align: 'left' }).setOrigin(0, 1).setDepth(150).setScrollFactor(0).setVisible(true);
+        });
         
         // Sensory overlay (vision cones, sound radii) - V toggles for testing
         this.showSensoryOverlay = true;
@@ -8115,28 +8119,20 @@ class GameScene extends Phaser.Scene {
         // Laser sight toggle (default on)
         this.laserEnabled = true;
         this.flashlightOn = true;
-        this.input.on('pointerdown', (p) => {
-            this.fireBullet(p);
-            if (this.playerStats.currentWeapon === 'smg' || this.playerStats.currentWeapon === 'rifle') this.holdingFire = true;
-        });
-        this.input.on('pointerup', () => { this.holdingFire = false; });
-        
-        // Mouse wheel for weapon switching
-        this.input.on('wheel', (pointer, gameObjects, deltaX, deltaY) => {
-            if (this.isPaused || this.isInventoryOpen) return;
-            if (deltaY > 0) this.switchWeapon(1);  // Scroll down = next weapon
-            else if (deltaY < 0) this.switchWeapon(-1); // Scroll up = previous weapon
-        });
 
         // Level text (UI elements like uiGraphics, bossBar already created above)
-        this.levelText = this.add.text(400, 300, `LEVEL ${this.currentLevel}`, { fontSize: '64px', fill: '#fff' }).setOrigin(0.5).setDepth(200);
+        withUiLayer(this, () => {
+            this.levelText = this.add.text(400, 300, `LEVEL ${this.currentLevel}`, { fontSize: '64px', fill: '#fff' }).setOrigin(0.5).setDepth(200);
+        });
         this.tweens.add({ targets: this.levelText, alpha: 0, duration: 2000, delay: 1000 });
         
         // Play level start sound
         sfx.levelStart();
 
         this.createInventoryUI();
-        this.pauseText = this.add.text(400, 300, 'PAUSED', { fontSize: '48px', fill: '#fff' }).setOrigin(0.5).setDepth(200).setVisible(false);
+        withUiLayer(this, () => {
+            this.pauseText = this.add.text(400, 300, 'PAUSED', { fontSize: '48px', fill: '#fff' }).setOrigin(0.5).setDepth(200).setVisible(false);
+        });
 
         // Lighting & NVG
         this.lightShape = this.make.graphics({ x: 0, y: 0, add: false });
@@ -8434,18 +8430,13 @@ class GameScene extends Phaser.Scene {
         if (legBroken('leftLeg') || legBroken('rightLeg')) return; // Can't roll on a broken leg
 
         // Get movement direction or face direction
-        let vx = 0, vy = 0;
-        if (this.cursors.left.isDown || this.wasd.A.isDown) vx = -1;
-        else if (this.cursors.right.isDown || this.wasd.D.isDown) vx = 1;
-        if (this.cursors.up.isDown || this.wasd.W.isDown) vy = -1;
-        else if (this.cursors.down.isDown || this.wasd.S.isDown) vy = 1;
-        
-        // If not moving, dodge toward mouse
-        if (vx === 0 && vy === 0) {
-            const angle = Phaser.Math.Angle.Between(
-                this.player.x, this.player.y,
-                this.input.activePointer.x, this.input.activePointer.y
-            );
+        const fs = this.inputState || (this.inputController ? this.inputController.getState() : null);
+        let vx = fs ? fs.moveX : 0;
+        let vy = fs ? fs.moveY : 0;
+
+        // If not moving, dodge toward aim direction
+        if (Math.abs(vx) < 0.05 && Math.abs(vy) < 0.05) {
+            const angle = this.getAimAngle();
             vx = Math.cos(angle);
             vy = Math.sin(angle);
         } else {
@@ -8826,11 +8817,8 @@ class GameScene extends Phaser.Scene {
         grenade.setDepth(15);
         grenade.hasExploded = false;
 
-        // Throw toward mouse
-        const angle = Phaser.Math.Angle.Between(
-            this.player.x, this.player.y,
-            this.input.activePointer.x, this.input.activePointer.y
-        );
+        // Throw toward aim direction
+        const angle = this.getAimAngle();
         this.physics.velocityFromRotation(angle, CONFIG.GRENADE.THROW_SPEED, grenade.body.velocity);
         
         // Slow down over time (drag)
@@ -9070,7 +9058,7 @@ class GameScene extends Phaser.Scene {
 
     renderInventoryPanel() {
         const ctx = this._invCtx || ensureInvCtx(this);
-        renderSharedInventoryPanel(this, ctx);
+        withUiLayer(this, () => renderSharedInventoryPanel(this, ctx));
     }
 
     /** Show "Are you sure?" dialog for deleting a dragged item. onConfirm: () => void to perform delete; rerender: () => void after close. */
@@ -9264,8 +9252,9 @@ class GameScene extends Phaser.Scene {
                     });
         const inZone = (px, py, z) => px >= z.left && px <= z.right && py >= z.top && py <= z.bottom;
         const getWorld = (ptr) => {
-            if (ptr.worldX != null) return { x: ptr.worldX, y: ptr.worldY };
-            const p = this.cameras.main.getWorldPoint(ptr.x, ptr.y);
+            // Rig popup is HUD-camera UI (virtual 800x600 space), not world-camera space.
+            const cam = this._hudCam || this.cameras.main;
+            const p = cam.getWorldPoint(ptr.x, ptr.y);
             return { x: p.x, y: p.y };
         };
         const backpackBounds = { left: 318, right: 432, top: 210, bottom: 381 };
@@ -9893,8 +9882,10 @@ class GameScene extends Phaser.Scene {
                 this.detectionRate = 20;
                 this.detectionDecay = 10;
                 this.stealthAlerted = false;
-                this.detectionBar = this.add.graphics().setDepth(150);
-                this.detectionText = this.add.text(400, 40, "STEALTH", { fontSize: '16px', fill: '#fff' }).setOrigin(0.5).setDepth(150);
+                withUiLayer(this, () => {
+                    this.detectionBar = this.add.graphics().setDepth(150);
+                    this.detectionText = this.add.text(400, 40, "STEALTH", { fontSize: '16px', fill: '#fff' }).setOrigin(0.5).setDepth(150);
+                });
                 
                 // Patrol enemies
                 this.patrolEnemies = [];
@@ -10425,7 +10416,9 @@ class GameScene extends Phaser.Scene {
     
     createMinimap() {
         // Create minimap container in bottom-right corner (hidden until map pickup found)
-        this.minimapGraphics = this.add.graphics().setDepth(200).setScrollFactor(0);
+        withUiLayer(this, () => {
+            this.minimapGraphics = this.add.graphics().setDepth(200).setScrollFactor(0);
+        });
         this.minimapX = 795;  // Far right edge
         this.minimapY = 595;  // Far bottom edge
         this.minimapRoomSize = 18;  // Slightly smaller rooms
@@ -10694,8 +10687,10 @@ class GameScene extends Phaser.Scene {
             this.stealthAlerted = false;
             
             // Create detection UI
-            this.detectionBar = this.add.graphics().setDepth(150);
-            this.detectionText = this.add.text(400, 40, "STEALTH", { fontSize: '16px', fill: '#fff' }).setOrigin(0.5).setDepth(150);
+            withUiLayer(this, () => {
+                this.detectionBar = this.add.graphics().setDepth(150);
+                this.detectionText = this.add.text(400, 40, "STEALTH", { fontSize: '16px', fill: '#fff' }).setOrigin(0.5).setDepth(150);
+            });
             
             // Graveyard patrol enemies (stealth section)
             this.patrolEnemies = [];
@@ -11096,11 +11091,32 @@ class GameScene extends Phaser.Scene {
         this.cancelReload();
     }
 
+    /** Current aim angle (radians, world space) from the unified InputController. */
+    getAimAngle() {
+        if (this.inputState && typeof this.inputState.aimAngle === 'number') return this.inputState.aimAngle;
+        if (this.inputController) return this.inputController.getAimAngle();
+        return 0;
+    }
+
+    /** Fire the current weapon along the unified aim angle. */
+    fireAtAim() {
+        if (!this.player) return;
+        const angle = this.getAimAngle();
+        this.fireBullet({
+            x: this.player.x + Math.cos(angle) * 600,
+            y: this.player.y + Math.sin(angle) * 600
+        });
+    }
+
     update(time, delta) {
         // Inventory-only mode (hideout CHARACTER tab): no game loop
         if (this.inventoryOnlyMode) return;
         // Skip all updates during level transitions
         if (this.isTransitioning) return;
+
+        // Sample unified input once per frame (keyboard + mouse + touch)
+        const input = this.inputController ? this.inputController.update() : null;
+        this.inputState = input;
         
         // Door delay (both arms broken): complete after 1.5s — run every frame so delay always applies
         if (this.doorPending && this.time.now - this.doorPending.start >= 1500) {
@@ -11115,15 +11131,15 @@ class GameScene extends Phaser.Scene {
         }
         
         // Input handling (works even when paused for menu/inventory)
-        if (Phaser.Input.Keyboard.JustDown(this.keys.tab) || Phaser.Input.Keyboard.JustDown(this.keys.inv)) {
+        if (input.toggleInventory) {
             this.toggleInventory();
         }
-        if (Phaser.Input.Keyboard.JustDown(this.keys.esc)) {
+        if (input.pause) {
             if (this.isInventoryOpen) this.toggleInventory();
             else this.togglePause();
         }
 
-        if (Phaser.Input.Keyboard.JustDown(this.keys.nvg)) {
+        if (input.toggleNvg) {
             if (hasEquippedNvg(this.playerStats)) {
                 sfx.toggleNVG();
                 this.nvgOn = !this.nvgOn;
@@ -11141,22 +11157,22 @@ class GameScene extends Phaser.Scene {
             }
         }
 
-        // Laser sight toggle (L key)
-        if (Phaser.Input.Keyboard.JustDown(this.keys.visionDebug)) {
+        // Vision debug overlay toggle (V)
+        if (input.toggleVisionDebug) {
             this.showSensoryOverlay = !this.showSensoryOverlay;
             if (this.walkerVisionGraphics) this.walkerVisionGraphics.setVisible(this.showSensoryOverlay);
             if (this.leaperVisionGraphics) this.leaperVisionGraphics.setVisible(this.showSensoryOverlay);
         }
-        if (Phaser.Input.Keyboard.JustDown(this.keys.damageLog)) {
+        if (input.toggleDamageLog) {
             this.damageLogVisible = !this.damageLogVisible;
             if (this.damageLogText) this.damageLogText.setVisible(this.damageLogVisible);
         }
-        if (Phaser.Input.Keyboard.JustDown(this.keys.laser)) {
+        if (input.toggleLaser) {
             this.laserEnabled = !this.laserEnabled;
             sfx.click();
             this.showFloatingText(this.player.x, this.player.y - 40, this.laserEnabled ? "LASER ON" : "LASER OFF", 0xff0000);
         }
-        if (Phaser.Input.Keyboard.JustDown(this.keys.flashlight) && this.playerStats.hasFlashlight) {
+        if (input.toggleFlashlight && this.playerStats.hasFlashlight) {
             this.flashlightOn = !this.flashlightOn;
             sfx.click();
             this.showFloatingText(this.player.x, this.player.y - 40, this.flashlightOn ? "FLASHLIGHT ON" : "FLASHLIGHT OFF", 0xffffff);
@@ -11164,10 +11180,13 @@ class GameScene extends Phaser.Scene {
 
         if (this.isPaused) return;
 
+        // Mouse wheel weapon switch
+        if (input.wheelSwitch > 0) this.switchWeapon(1);
+        else if (input.wheelSwitch < 0) this.switchWeapon(-1);
+
         // Face aim direction (Kenney sprites face +X / right) + broken-arm sway
         if (this.player && this.player.active && !this.isInventoryOpen) {
-            const aim = this.input.activePointer;
-            let rot = Phaser.Math.Angle.Between(this.player.x, this.player.y, aim.worldX, aim.worldY);
+            let rot = input.aimAngle;
             const limbHpAim = this.playerStats.limbHp;
             const armBroken = limbHpAim && (limbHasBreak(limbHpAim, 'leftArm') || limbHasBreak(limbHpAim, 'rightArm'));
             if (armBroken) {
@@ -11178,10 +11197,15 @@ class GameScene extends Phaser.Scene {
             this.player.setRotation(rot);
         }
 
-        // Full auto: while holding fire with SMG/rifle, keep firing at rate of fire
-        if (this.holdingFire && (this.playerStats.currentWeapon === 'smg' || this.playerStats.currentWeapon === 'rifle')) {
-            this.fireBullet(this.input.activePointer);
+        // Fire: press edge fires once; holding keeps SMG/rifle firing at rate of fire
+        const isAutoWeapon = (this.playerStats.currentWeapon === 'smg' || this.playerStats.currentWeapon === 'rifle');
+        if (input.firePressed) {
+            this.fireAtAim();
+            if (isAutoWeapon) this.holdingFire = true;
+        } else if (input.fire && this.holdingFire && isAutoWeapon) {
+            this.fireAtAim();
         }
+        if (!input.fire) this.holdingFire = false;
 
         this.processBleedTick();
         this.processBloodAndInfection(time, delta);
@@ -11192,7 +11216,7 @@ class GameScene extends Phaser.Scene {
         this.enemies.getChildren().forEach(e => { e.revealedByFlashlight = false; });
         if (this.playerStats.hasFlashlight && this.flashlightOn) {
             const flashRange = this.hasNoGoodArms() ? CONFIG.PLAYER.FLASHLIGHT_RANGE * 0.4 : CONFIG.PLAYER.FLASHLIGHT_RANGE;
-            const angle = Phaser.Math.Angle.Between(this.player.x, this.player.y, this.input.activePointer.x, this.input.activePointer.y);
+            const angle = input.aimAngle;
             this.enemies.getChildren().forEach(e => {
                 if (!e.active) return;
                 const dist = Phaser.Math.Distance.Between(this.player.x, this.player.y, e.x, e.y);
@@ -11339,7 +11363,7 @@ class GameScene extends Phaser.Scene {
             }
             if (this.playerStats.hasFlashlight && this.flashlightOn) {
                 const flashRange = this.hasNoGoodArms() ? CONFIG.PLAYER.FLASHLIGHT_RANGE * 0.4 : CONFIG.PLAYER.FLASHLIGHT_RANGE;
-                const angle = Phaser.Math.Angle.Between(this.player.x, this.player.y, this.input.activePointer.x, this.input.activePointer.y);
+                const angle = input.aimAngle;
                 this.lightShape.fillStyle(0xffffff);
                 this.lightShape.slice(this.player.x, this.player.y, flashRange, angle - CONFIG.PLAYER.FLASHLIGHT_ANGLE, angle + CONFIG.PLAYER.FLASHLIGHT_ANGLE);
                 this.lightShape.fill();
@@ -11371,8 +11395,8 @@ class GameScene extends Phaser.Scene {
                 this.recoverFromKnockdown();
             } else {
                 this.pinnedBy.setPosition(this.player.x, this.player.y);
-                if (Phaser.Input.Keyboard.JustDown(this.keys.space) && !this.hasBothArmsBlacked()) this.recoverFromKnockdown();
-                else if (Phaser.Input.Keyboard.JustDown(this.keys.space) && this.hasBothArmsBlacked()) this.showFloatingText(this.player.x, this.player.y - 50, "ARMS DESTROYED - CAN'T BREAK FREE", 0xff0000);
+                if (input.dodge && !this.hasBothArmsBlacked()) this.recoverFromKnockdown();
+                else if (input.dodge && this.hasBothArmsBlacked()) this.showFloatingText(this.player.x, this.player.y - 50, "ARMS DESTROYED - CAN'T BREAK FREE", 0xff0000);
                 else {
                     const cfg = CONFIG.ENEMIES.LEAPER;
                     const interval = cfg.PIN_DAMAGE_INTERVAL_MS != null ? cfg.PIN_DAMAGE_INTERVAL_MS : 1000;
@@ -11423,33 +11447,33 @@ class GameScene extends Phaser.Scene {
             }
         });
 
-        // Dodge roll (SPACE when not pinned)
-        if (Phaser.Input.Keyboard.JustDown(this.keys.space) && !this.isDodging) {
+        // Dodge roll (SPACE / Dodge button when not pinned)
+        if (input.dodge && !this.isDodging) {
             this.performDodgeRoll();
         }
         
-        // Reload (R key)
-        if (Phaser.Input.Keyboard.JustDown(this.keys.reload)) {
+        // Reload (R key / Reload button)
+        if (input.reload) {
             this.startReload();
         }
         
         // Grenade (G key)
-        if (Phaser.Input.Keyboard.JustDown(this.keys.grenade)) {
+        if (input.throwGrenade) {
             this.throwGrenade();
         }
         
         // Consumables (1, 2, 3 keys)
-        if (Phaser.Input.Keyboard.JustDown(this.keys.consumable1)) {
+        if (input.useConsumable1) {
             this.useConsumable(0);
         }
-        if (Phaser.Input.Keyboard.JustDown(this.keys.consumable2)) {
+        if (input.useConsumable2) {
             this.useConsumable(1);
         }
-        if (Phaser.Input.Keyboard.JustDown(this.keys.consumable3)) {
+        if (input.useConsumable3) {
             this.useConsumable(2);
         }
 
-        if (Phaser.Input.Keyboard.JustDown(this.keys.crouch)) {
+        if (input.crouch) {
             this.isCrouching = !this.isCrouching;
         }
 
@@ -11468,7 +11492,7 @@ class GameScene extends Phaser.Scene {
 
             if (this.isCrouching) {
                 speed = CONFIG.PLAYER.CROUCH_SPEED * this.speedMultiplier;
-            } else if ((this.cursors.shift.isDown || this.wasd.SHIFT.isDown) && this.playerStats.stamina > 0 && !oneLegBlacked && !bothLegsBlacked) {
+            } else if (input.sprint && this.playerStats.stamina > 0 && !oneLegBlacked && !bothLegsBlacked) {
                 speed = CONFIG.PLAYER.SPRINT_SPEED * this.speedMultiplier;
                 this.playerStats.stamina -= CONFIG.PLAYER.STAMINA_DRAIN;
             } else if (this.playerStats.stamina < this.playerStats.maxStamina) {
@@ -11477,10 +11501,8 @@ class GameScene extends Phaser.Scene {
 
             let vx = 0, vy = 0;
             if (!bothLegsBlacked) {
-                if (this.cursors.left.isDown || this.wasd.A.isDown) vx = -1;
-                else if (this.cursors.right.isDown || this.wasd.D.isDown) vx = 1;
-                if (this.cursors.up.isDown || this.wasd.W.isDown) vy = -1;
-                else if (this.cursors.down.isDown || this.wasd.S.isDown) vy = 1;
+                vx = input.moveX;
+                vy = input.moveY;
             }
 
             if (oneLegBlacked) {
@@ -11490,11 +11512,12 @@ class GameScene extends Phaser.Scene {
                 else speed *= 0.5;
             }
 
-            const wasSprintBeforeBreak = !this.isCrouching && !oneLegBlacked && (this.cursors.shift.isDown || this.wasd.SHIFT.isDown) && this.playerStats.stamina > 0;
+            const wasSprintBeforeBreak = !this.isCrouching && !oneLegBlacked && input.sprint && this.playerStats.stamina > 0;
 
-            if (vx !== 0 || vy !== 0) {
-                const len = Math.sqrt(vx * vx + vy * vy);
-                this.player.setVelocity((vx / len) * speed, (vy / len) * speed);
+            if (Math.abs(vx) > 0.001 || Math.abs(vy) > 0.001) {
+                // moveX/moveY are already a normalized vector scaled by analog
+                // magnitude (keyboard = unit length, touch stick = 0..1).
+                this.player.setVelocity(vx * speed, vy * speed);
                 if (!this.silentFootsteps && !this.isCrouching) {
                     const isRunning = wasSprintBeforeBreak && !oneLegBlacked;
                     const isLimping = oneLegBlacked || oneLegBroken;
@@ -11522,9 +11545,9 @@ class GameScene extends Phaser.Scene {
                 }
             }
 
-            if (Phaser.Input.Keyboard.JustDown(this.keys.melee)) this.meleeAttack();
-            if (Phaser.Input.Keyboard.JustDown(this.keys.switch)) this.switchWeapon();
-            if (Phaser.Input.Keyboard.JustDown(this.keys.interact)) {
+            if (input.melee) this.meleeAttack();
+            if (input.switchWeapon) this.switchWeapon();
+            if (input.interact) {
                 if (this.currentLevel === 2 && this.checkDebris()) return;
                 if ((this.currentLevel === 5 || this.currentLevel === 7) && this.checkSwitch()) return;
                 if (this.checkDoor()) return;
@@ -11574,7 +11597,7 @@ class GameScene extends Phaser.Scene {
         sfx.melee();
 
         const slash = this.add.sprite(this.player.x, this.player.y, 'slash').setTint(0xffffff).setDepth(20);
-        const angle = Phaser.Math.Angle.Between(this.player.x, this.player.y, this.input.activePointer.x, this.input.activePointer.y);
+        const angle = this.getAimAngle();
         slash.setRotation(angle);
         const vec = this.physics.velocityFromRotation(angle, 40);
         slash.setPosition(this.player.x + vec.x, this.player.y + vec.y);
@@ -12133,6 +12156,7 @@ class GameScene extends Phaser.Scene {
     }
 
     showDeathRecap(recap) {
+        this._uiLayerDepth = (this._uiLayerDepth || 0) + 1;
         const depth = 2000;
         const overlay = this.add.rectangle(400, 300, 800, 600, 0x000000, 0.72).setScrollFactor(0).setDepth(depth);
         const panel = this.add.rectangle(400, 300, 420, 340, 0x1a1a1a, 0.95).setStrokeStyle(2, 0xaa2222).setScrollFactor(0).setDepth(depth + 1);
@@ -12168,6 +12192,7 @@ class GameScene extends Phaser.Scene {
             }
         };
         this.input.keyboard.on('keydown', this._deathRecapKeyHandler);
+        this._uiLayerDepth = Math.max(0, (this._uiLayerDepth || 1) - 1);
     }
 
     continueAfterDeathRecap() {
@@ -12740,6 +12765,7 @@ class GameScene extends Phaser.Scene {
     }
     
     showLevelCompleteChoice() {
+        this._uiLayerDepth = (this._uiLayerDepth || 0) + 1;
         const LEVEL_NAMES = ['', 'Street', 'Apartment', 'Rooftop', 'Sewers', 'Hospital', 'Mall', 'Cemetery'];
         const currentName = LEVEL_NAMES[this.currentLevel];
         const nextName = LEVEL_NAMES[this.currentLevel + 1] || 'Unknown';
@@ -12819,6 +12845,7 @@ class GameScene extends Phaser.Scene {
         const hintText = this.add.text(400, 480, 'ENTER = Continue  |  ESC = Hideout', { 
             fontSize: '14px', fill: '#666666' 
         }).setOrigin(0.5).setDepth(501);
+        this._uiLayerDepth = Math.max(0, (this._uiLayerDepth || 1) - 1);
     }
 
     winGame() {
@@ -13489,15 +13516,17 @@ class GameScene extends Phaser.Scene {
             // Slot number
             if (!this.consumableSlotTexts) {
                 this.consumableSlotTexts = [];
-                for (let j = 0; j < 3; j++) {
-                    const numText = this.add.text(20 + j * (slotSize + slotSpacing), slotY + slotSize + 2, `${j + 1}`, 
-                        { fontSize: '12px', fill: '#888' }).setDepth(101);
-                    this.consumableSlotTexts.push(numText);
-                    
-                    const iconText = this.add.text(20 + j * (slotSize + slotSpacing) + slotSize/2 - 8, slotY + 8, '', 
-                        { fontSize: '18px' }).setDepth(101);
-                    this.consumableSlotTexts.push(iconText);
-                }
+                withUiLayer(this, () => {
+                    for (let j = 0; j < 3; j++) {
+                        const numText = this.add.text(20 + j * (slotSize + slotSpacing), slotY + slotSize + 2, `${j + 1}`, 
+                            { fontSize: '12px', fill: '#888' }).setDepth(101);
+                        this.consumableSlotTexts.push(numText);
+                        
+                        const iconText = this.add.text(20 + j * (slotSize + slotSpacing) + slotSize/2 - 8, slotY + 8, '', 
+                            { fontSize: '18px' }).setDepth(101);
+                        this.consumableSlotTexts.push(iconText);
+                    }
+                });
             }
             
             // Update slot icon
@@ -13524,9 +13553,8 @@ class GameScene extends Phaser.Scene {
         const modEffects = this.weaponModEffects?.[weapon];
         if (!modEffects || !modEffects.hasLaser) return;
         
-        // Draw laser line from player to mouse pointer
-        const pointer = this.input.activePointer;
-        const angle = Phaser.Math.Angle.Between(this.player.x, this.player.y, pointer.x, pointer.y);
+        // Draw laser line from player to aim direction
+        const angle = this.getAimAngle();
         
         // Calculate laser endpoint (limited range of 300 pixels)
         const laserRange = 300;
@@ -13546,6 +13574,12 @@ class GameScene extends Phaser.Scene {
     }
     
     shutdown() {
+        // Tear down unified input (keyboard/pointer listeners + touch overlay)
+        if (this.inputController) {
+            this.inputController.destroy();
+            this.inputController = null;
+        }
+        this.inputState = null;
         // Clean up keyboard handlers from level complete choice
         if (this.levelChoiceEnterHandler) {
             this.input.keyboard.off('keydown-ENTER', this.levelChoiceEnterHandler);
@@ -13561,6 +13595,8 @@ class GameScene extends Phaser.Scene {
         
         // Clear consumable slot texts reference
         this.consumableSlotTexts = null;
+        if (this._disposeGameStage) this._disposeGameStage();
+        if (this._disposeFixedStage) this._disposeFixedStage();
     }
 }
 
@@ -13578,12 +13614,18 @@ const config = {
         arcade: { gravity: { y: 0 } }
     },
     scene: [MainMenuScene, GameScene, HideoutScene],
+    // Responsive landscape: canvas fills the viewport (CSS 100vw/100dvh).
+    // Scenes manage their own camera framing against the 800x600 design space
+    // (see src/viewport.js).
     scale: {
-        mode: Phaser.Scale.FIT,
-        autoCenter: Phaser.Scale.CENTER_BOTH
+        mode: Phaser.Scale.RESIZE,
+        autoCenter: Phaser.Scale.NO_CENTER,
+        expandParent: false
     }
 };
 
 const game = new Phaser.Game(config);
+// Debug/headless-test handle (read-only inspection from devtools / smoke scripts).
+window.__game = game;
 // Block browser right-click on the entire document (menus + in-game) so right-click can be used for game actions
 document.addEventListener('contextmenu', function (e) { e.preventDefault(); }, true);

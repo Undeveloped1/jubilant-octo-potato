@@ -1035,8 +1035,10 @@ export function renderInventoryPanel(scene, ctx) {
         });
     }
     const getWorld = (ptr) => {
-        if (ptr.worldX != null) return { x: ptr.worldX, y: ptr.worldY };
-        const p = scene.cameras.main.getWorldPoint(ptr.x, ptr.y);
+        // Inventory/inventory-only UI lives in the 800x600 design space rendered by
+        // the HUD camera (GameScene) or the fixed-stage main camera (Hideout).
+        const cam = scene._hudCam || scene.cameras.main;
+        const p = cam.getWorldPoint(ptr.x, ptr.y);
         return { x: p.x, y: p.y };
     };
     const inZone = (px, py, z) => px >= z.left && px <= z.right && py >= z.top && py <= z.bottom;
