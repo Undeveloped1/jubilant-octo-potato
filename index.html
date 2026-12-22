@@ -68,17 +68,56 @@
             position: fixed;
             inset: 0;
             z-index: 2000;
+            flex-direction: column;
+            gap: 16px;
             align-items: center;
             justify-content: center;
             background: rgba(11, 13, 16, 0.96);
             color: #e2a447;
             font-family: 'Barlow Condensed', 'Arial Narrow', Arial, sans-serif;
-            font-size: 22px;
+            font-size: 24px;
             letter-spacing: 0.08em;
             text-transform: uppercase;
-            pointer-events: none;
+            pointer-events: auto;
             text-align: center;
             padding: 24px;
+        }
+        #rotate-hint .rh-sub {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 12px;
+            color: #9aa3ad;
+            text-transform: none;
+            letter-spacing: 0;
+            max-width: 300px;
+            line-height: 1.5;
+        }
+        #rotate-hint .rh-btn {
+            background: #e2a447;
+            color: #0b0d10;
+            border: none;
+            border-radius: 4px;
+            padding: 14px 22px;
+            font-family: 'Barlow Condensed', sans-serif;
+            font-weight: 700;
+            font-size: 18px;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            min-height: 48px;
+            cursor: pointer;
+        }
+        #rotate-hint .rh-skip {
+            background: transparent;
+            color: #8b929a;
+            border: 1px solid rgba(212, 185, 130, 0.3);
+            border-radius: 4px;
+            padding: 10px 18px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 12px;
+            min-height: 44px;
+            cursor: pointer;
+        }
+        #rotate-hint.rh-dismissed {
+            display: none !important;
         }
         @media (orientation: portrait) and (pointer: coarse) {
             #rotate-hint { display: flex; }
@@ -88,7 +127,48 @@
 <body>
     <div id="game-container"></div>
     <div id="ui-root"></div>
-    <div id="rotate-hint">Rotate your device to landscape</div>
+    <div id="rotate-hint">
+        <div>Rotate to landscape</div>
+        <div class="rh-sub">If Android auto-rotate is off, tap below to force fullscreen landscape.</div>
+        <button type="button" class="rh-btn" id="rh-lock-btn">Enter Fullscreen Landscape</button>
+        <button type="button" class="rh-skip" id="rh-skip-btn">Continue anyway</button>
+    </div>
+    <script>
+        (function () {
+            const hint = document.getElementById('rotate-hint');
+            const lockBtn = document.getElementById('rh-lock-btn');
+            const skipBtn = document.getElementById('rh-skip-btn');
+            if (!hint) return;
+            const syncHint = () => {
+                if (window.innerWidth > window.innerHeight) {
+                    hint.style.display = 'none';
+                } else if (!hint.classList.contains('rh-dismissed')) {
+                    hint.style.display = '';
+                }
+            };
+            window.addEventListener('resize', syncHint);
+            window.addEventListener('orientationchange', () => setTimeout(syncHint, 150));
+            if (window.visualViewport) window.visualViewport.addEventListener('resize', syncHint);
+            if (lockBtn) {
+                lockBtn.addEventListener('click', async () => {
+                    try {
+                        const el = document.documentElement;
+                        if (el.requestFullscreen) await el.requestFullscreen();
+                        else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+                        if (screen.orientation && screen.orientation.lock) {
+                            await screen.orientation.lock('landscape');
+                        }
+                    } catch (e) { /* fallback: dismiss overlay so player isn't trapped */ }
+                    hint.classList.add('rh-dismissed');
+                    setTimeout(syncHint, 200);
+                });
+            }
+            if (skipBtn) {
+                skipBtn.addEventListener('click', () => hint.classList.add('rh-dismissed'));
+            }
+            syncHint();
+        })();
+    </script>
     <script type="module" src="/src/main.js"></script>
 </body>
 </html>
