@@ -99,11 +99,11 @@ describe('SuburbsScene input + vision cone contract', () => {
         expect(scene).toContain("import { computeVisionPolygon, DUSK_VISION } from '../vision.js'");
         expect(scene).toContain('this.overworldGeom.sightRects');
         expect(scene).toContain('this.geom.wallRects');
-        // outer + inner cone polygons
+        // outer + inner cone polygons (single cached raycast + derived inner cone for mobile 60fps)
         expect(scene).toContain('outerPts');
         expect(scene).toContain('innerPts');
         expect(scene).toMatch(/computeVisionPolygon\(x, y, this\.aimAngle, halfAngle, range, walls/);
-        expect(scene).toMatch(/computeVisionPolygon\(x, y, this\.aimAngle, halfAngle \* 0\.6, range \* 0\.52, walls/);
+        expect(scene).toContain('this.overworldRT');
     });
 
     it('shows the top HUD strip with the location format H5 · 1F · FOYER', () => {

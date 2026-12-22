@@ -147,9 +147,12 @@ export class SuburbsScene extends Phaser.Scene {
         this._snapCamera = true;
         this._lastPrompt = '';
         this._clock = 0;
+        this._lastFxDrawMs = -999;
+        this._visionCache = { mode: null, x: NaN, y: NaN, angle: NaN, outerPts: null, innerPts: null };
 
         /* ---------- render layers ---------- */
         this.worldGfx = this.add.graphics().setDepth(0);
+        this.overworldRT = null;
         this.labelLayer = this.add.container(0, 0).setDepth(3);
         this.overlayGfx = this.add.graphics().setDepth(10);
         this.fxGfx = this.add.graphics().setDepth(11);
@@ -202,6 +205,10 @@ export class SuburbsScene extends Phaser.Scene {
         }
         if (this.labelLayer) {
             this.labelLayer.removeAll(true);
+        }
+        if (this.overworldRT) {
+            this.overworldRT.destroy();
+            this.overworldRT = null;
         }
     }
 
@@ -523,53 +530,73 @@ export class SuburbsScene extends Phaser.Scene {
         this.fxGfx.clear();
         this.visionGfx.clear();
         this._clearLabels();
+        this._lastFxDrawMs = -999;
+        this._visionCache.mode = null;
 
         const W = SUBURBS_DIMENSIONS.width;
         const H = SUBURBS_DIMENSIONS.height;
 
-        // --- base twilight + lawn field between forest bands
-        g.fillStyle(PAL.indigo, 1);
-        g.fillRect(-200, -200, W + 400, H + 400);
-        g.fillStyle(PAL.lawnDark, 1);
-        g.fillRect(200, 140, 2000, 2040);
+        // Bake the 402-tree / 50k-triangle static overworld vector art ONCE into a single RenderTexture
+        // so mobile GPUs draw 2 triangles per frame instead of re-tessellating 1,400+ circles at 60fps.
+        if (!this.overworldRT) {
+            g.setVisible(true);
+            // --- base twilight + lawn field between forest bands
+            g.fillStyle(PAL.indigo, 1);
+            g.fillRect(0, 0, W, H);
+            g.fillStyle(PAL.lawnDark, 1);
+            g.fillRect(200, 140, 2000, 2040);
 
-        // --- per-house yard patches (slightly lighter lawn)
-        g.fillStyle(PAL.lawn, 1);
-        for (const h of HOUSES) {
-            const f = h.footprint;
-            g.fillRect(f.x - 46, f.y - 46, f.w + 92, f.h + 92);
+            // --- per-house yard patches (slightly lighter lawn)
+            g.fillStyle(PAL.lawn, 1);
+            for (const h of HOUSES) {
+                const f = h.footprint;
+                g.fillRect(f.x - 46, f.y - 46, f.w + 92, f.h + 92);
+            }
+
+            // --- roads: keyhole cul-de-sac bulb + entrance stem + south cross-road
+            this._drawRoads(g);
+
+            // --- driveways
+            for (const h of HOUSES) {
+                const pts = h.driveway.map(([x, y]) => ({ x, y }));
+                g.fillStyle(PAL.concrete, 1);
+                g.fillPoints(pts, true);
+                g.lineStyle(3, PAL.curb, 0.55);
+                g.strokePoints(pts, true);
+            }
+
+            // --- forest floor bands + trees
+            g.fillStyle(PAL.forest, 1);
+            g.fillRect(0, 0, 200, H);
+            g.fillRect(2200, 0, 200, H);
+            g.fillRect(0, 0, W, 140);
+            this._drawForest(g);
+
+            // --- center island
+            this._drawIsland(g);
+
+            // --- plane crash debris field (fuselage static; flames are dynamic)
+            this._drawCrashSite(g);
+
+            // --- houses
+            this._drawHouses(g);
+
+            // --- parked vehicles
+            this._drawVehicles(g);
+
+            if (this.add && typeof this.add.renderTexture === 'function') {
+                this.overworldRT = this.add.renderTexture(0, 0, W, H).setOrigin(0, 0).setDepth(0);
+                this.overworldRT.draw(g, 0, 0);
+                g.clear();
+                g.setVisible(false);
+            }
+        } else {
+            // Instant return to overworld: re-show cached texture & re-add lightweight labels
+            this.overworldRT.setVisible(true);
+            g.setVisible(false);
+            this._drawCrashSiteLabelsOnly();
+            this._drawHouseLabelsOnly();
         }
-
-        // --- roads: keyhole cul-de-sac bulb + entrance stem + south cross-road
-        this._drawRoads(g);
-
-        // --- driveways
-        for (const h of HOUSES) {
-            const pts = h.driveway.map(([x, y]) => ({ x, y }));
-            g.fillStyle(PAL.concrete, 1);
-            g.fillPoints(pts, true);
-            g.lineStyle(3, PAL.curb, 0.55);
-            g.strokePoints(pts, true);
-        }
-
-        // --- forest floor bands + trees
-        g.fillStyle(PAL.forest, 1);
-        g.fillRect(0, 0, 200, H);
-        g.fillRect(2200, 0, 200, H);
-        g.fillRect(0, 0, W, 140);
-        this._drawForest(g);
-
-        // --- center island
-        this._drawIsland(g);
-
-        // --- plane crash debris field (fuselage static; flames are dynamic)
-        this._drawCrashSite(g);
-
-        // --- houses
-        this._drawHouses(g);
-
-        // --- parked vehicles
-        this._drawVehicles(g);
 
         // --- twilight dusk overlay (static, above world art)
         const og = this.overlayGfx;
@@ -579,6 +606,32 @@ export class SuburbsScene extends Phaser.Scene {
 
         this._applyCameraOnce();
         this._updateHud();
+    }
+
+    _drawCrashSiteLabelsOnly() {
+        this._addLabel(CRASH_SITE.center.x, CRASH_SITE.center.y + 42, 'PLANE CRASH · JET-FUEL FIRE', {
+            size: 11,
+            color: '#ff9a4a',
+            alpha: 0.9,
+            bold: true,
+        });
+    }
+
+    _drawHouseLabelsOnly() {
+        for (const h of HOUSES) {
+            const f = h.footprint;
+            this._addLabel(f.x + f.w / 2, f.y + f.h / 2 - 8, h.id, {
+                size: 16,
+                color: '#f4e9d4',
+                alpha: 0.92,
+                bold: true,
+            });
+            this._addLabel(f.x + f.w / 2, f.y + f.h / 2 + 12, (h.subtitle || h.role || '').toUpperCase(), {
+                size: 9,
+                color: '#d8ccb4',
+                alpha: 0.65,
+            });
+        }
     }
 
     _drawRoads(g) {
@@ -900,11 +953,15 @@ export class SuburbsScene extends Phaser.Scene {
      * --------------------------------------------------------------------- */
 
     _renderInterior() {
+        if (this.overworldRT) this.overworldRT.setVisible(false);
         const g = this.worldGfx;
+        g.setVisible(true);
         g.clear();
         this.fxGfx.clear();
         this.visionGfx.clear();
         this._clearLabels();
+        this._lastFxDrawMs = -999;
+        this._visionCache.mode = null;
 
         const geom = this.geom;
         const W = geom.widthPx;
@@ -1073,20 +1130,22 @@ export class SuburbsScene extends Phaser.Scene {
         const fx = this.fxGfx;
         const vg = this.visionGfx;
         const pg = this.playerGfx;
-        fx.clear();
         vg.clear();
         pg.clear();
 
         const x = this.pos.x;
         const y = this.pos.y;
 
-        if (this.mode === 'overworld') {
+        // Throttle overworld flame/lamp flicker redraws to ~15 Hz (saves 4x mobile GPU uploads)
+        if (this.mode === 'overworld' && (time - this._lastFxDrawMs >= 66 || this._lastFxDrawMs < 0)) {
+            this._lastFxDrawMs = time;
+            fx.clear();
             // --- flickering sodium-vapor streetlamp glow
             const lamp = CENTER_ISLAND.features.streetlamp;
             const flick = 0.85 + 0.15 * Math.sin(time * 0.006) * Math.sin(time * 0.017 + 1.3);
-            for (let i = 3; i >= 1; i--) {
-                fx.fillStyle(PAL.amber, 0.055 * flick * i);
-                fx.fillCircle(lamp.x, lamp.y, 70 * i * flick);
+            for (let i = 2; i >= 1; i--) {
+                fx.fillStyle(PAL.amber, 0.065 * flick * i);
+                fx.fillCircle(lamp.x, lamp.y, 95 * i * flick);
             }
             // porch lights
             for (const pool of SUBURBS_CUL_DE_SAC.overworld.lightPools) {
@@ -1102,10 +1161,8 @@ export class SuburbsScene extends Phaser.Scene {
                 const ph = time * 0.011 + i * 1.7;
                 const h = 26 + 18 * Math.abs(Math.sin(ph)) + 8 * Math.sin(ph * 2.3);
                 const w = 15 + 5 * Math.sin(ph * 1.9);
-                // outer flame
                 fx.fillStyle(PAL.fire, 0.55 + 0.2 * Math.sin(ph * 3.1));
                 fx.fillTriangle(fx0 - w, fus.y + 8, fx0 + w, fus.y + 8, fx0 + Math.sin(ph) * 6, fus.y - h);
-                // core
                 fx.fillStyle(PAL.amberHot, 0.75);
                 fx.fillTriangle(fx0 - w * 0.45, fus.y + 8, fx0 + w * 0.45, fus.y + 8, fx0 + Math.sin(ph) * 3, fus.y - h * 0.55);
             }
@@ -1123,25 +1180,41 @@ export class SuburbsScene extends Phaser.Scene {
             fx.fillCircle(CRASH_SITE.center.x, CRASH_SITE.center.y, 340);
         }
 
-        // --- two-layer raycast vision cone, clipped by walls / trees / hedges
-        const walls = this.mode === 'overworld' ? this.overworldGeom.sightRects : this.geom.wallRects;
-        const range = this.mode === 'overworld'
-            ? WALKTHROUGH_TUNING.overworldConeRange
-            : WALKTHROUGH_TUNING.interiorConeRange;
-        const halfAngle = this.mode === 'overworld'
-            ? WALKTHROUGH_TUNING.overworldConeHalfAngle
-            : WALKTHROUGH_TUNING.interiorConeHalfAngle;
+        // --- two-layer raycast vision cone (single 32-ray pass + pose cache; inner cone derived cheaply)
+        const vc = this._visionCache;
+        const moved = vc.mode !== this.mode
+            || Math.abs(x - vc.x) > 0.5
+            || Math.abs(y - vc.y) > 0.5
+            || Math.abs(this.aimAngle - vc.angle) > 0.008;
 
-        const outerPts = computeVisionPolygon(x, y, this.aimAngle, halfAngle, range, walls, 56);
-        const innerPts = computeVisionPolygon(x, y, this.aimAngle, halfAngle * 0.6, range * 0.52, walls, 36);
+        if (moved || !vc.outerPts) {
+            const walls = this.mode === 'overworld' ? this.overworldGeom.sightRects : this.geom.wallRects;
+            const range = this.mode === 'overworld'
+                ? WALKTHROUGH_TUNING.overworldConeRange
+                : WALKTHROUGH_TUNING.interiorConeRange;
+            const halfAngle = this.mode === 'overworld'
+                ? WALKTHROUGH_TUNING.overworldConeHalfAngle
+                : WALKTHROUGH_TUNING.interiorConeHalfAngle;
+
+            const outerPts = computeVisionPolygon(x, y, this.aimAngle, halfAngle, range, walls, 32);
+            const innerPts = outerPts.map((pt) => ({
+                x: x + (pt.x - x) * 0.52,
+                y: y + (pt.y - y) * 0.52,
+            }));
+            vc.mode = this.mode;
+            vc.x = x;
+            vc.y = y;
+            vc.angle = this.aimAngle;
+            vc.outerPts = outerPts;
+            vc.innerPts = innerPts;
+        }
 
         vg.fillStyle(PAL.amberHot, 0.1);
-        vg.fillPoints([{ x, y }, ...outerPts], true);
+        vg.fillPoints([{ x, y }, ...vc.outerPts], true);
         vg.fillStyle(PAL.amberHot, 0.14);
-        vg.fillPoints([{ x, y }, ...innerPts], true);
-        // thin cone edges
+        vg.fillPoints([{ x, y }, ...vc.innerPts], true);
         vg.lineStyle(1, PAL.amber, 0.28);
-        vg.strokePoints([{ x, y }, ...outerPts], true);
+        vg.strokePoints([{ x, y }, ...vc.outerPts], true);
 
         // --- nearby portal pulse
         const nearPortal = this.mode === 'overworld'

@@ -39,8 +39,6 @@
     border-left: 3px solid var(--amber);
     border-radius: var(--radius);
     box-shadow: var(--shadow-panel);
-    backdrop-filter: blur(4px);
-    -webkit-backdrop-filter: blur(4px);
 }
 
 .sh-kicker {
