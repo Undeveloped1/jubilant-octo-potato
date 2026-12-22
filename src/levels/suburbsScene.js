@@ -148,6 +148,7 @@ export class SuburbsScene extends Phaser.Scene {
         this._lastPrompt = '';
         this._clock = 0;
         this._lastFxDrawMs = -999;
+        this._lastPerfMs = -999;
         this._visionCache = { mode: null, x: NaN, y: NaN, angle: NaN, outerPts: null, innerPts: null };
 
         /* ---------- render layers ---------- */
@@ -286,6 +287,16 @@ export class SuburbsScene extends Phaser.Scene {
         this._drawDynamic(time);
         // Redraw handles fx/cone/player each frame; only update HUD when text changes.
         this._updateHud();
+        if (this.hud && this.hud.setPerf && time - this._lastPerfMs >= 450) {
+            this._lastPerfMs = time;
+            const fps = Math.round((this.game && this.game.loop && this.game.loop.actualFps) || 0);
+            const rType = this.game && this.game.renderer && this.game.renderer.type;
+            const rName = rType === Phaser.WEBGL ? 'WEBGL' : (rType === Phaser.CANVAS ? 'CANVAS' : 'OTHER');
+            const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) ? window.devicePixelRatio.toFixed(1) : '1';
+            const vw = Math.round(this.scale.width);
+            const vh = Math.round(this.scale.height);
+            this.hud.setPerf(`${fps} FPS · ${rName} · ${vw}x${vh} @${dpr}x · ${this.mode.toUpperCase()}`);
+        }
     }
 
     /* --------------------------------------------------------------------- *\

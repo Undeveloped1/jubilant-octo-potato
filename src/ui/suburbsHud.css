@@ -141,6 +141,23 @@
     color: var(--amber-strong);
 }
 
+/* Compact diagnostic FPS + renderer badge (bottom-left, non-interactive) */
+.sh-perf {
+    position: fixed;
+    left: calc(10px + env(safe-area-inset-left, 0px));
+    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    padding: 3px 8px;
+    background: rgba(11, 13, 16, 0.82);
+    border: 1px solid rgba(226, 164, 71, 0.32);
+    border-radius: 3px;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 11px;
+    color: #e2a447;
+    letter-spacing: 0.04em;
+    pointer-events: none;
+    z-index: 960;
+}
+
 .sh-toast {
     position: absolute;
     left: 50%;

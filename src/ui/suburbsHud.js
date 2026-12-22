@@ -30,6 +30,7 @@ export function createSuburbsHud(opts = {}) {
                 <button type="button" class="sh-btn" data-ref="menu">MENU</button>
             </div>
         </header>
+        <div class="sh-perf" data-ref="perf"></div>
         <div class="sh-toast" data-ref="toast" role="status" aria-live="polite"></div>
         <div class="sh-pause" data-ref="pause" hidden>
             <div class="sh-pause-card">
@@ -50,6 +51,7 @@ export function createSuburbsHud(opts = {}) {
         title: el.querySelector('[data-ref="title"]'),
         sub: el.querySelector('[data-ref="sub"]'),
         prompt: el.querySelector('[data-ref="prompt"]'),
+        perf: el.querySelector('[data-ref="perf"]'),
         toast: el.querySelector('[data-ref="toast"]'),
         pause: el.querySelector('[data-ref="pause"]'),
     };
@@ -105,11 +107,18 @@ export function createSuburbsHud(opts = {}) {
         else refs.pause.setAttribute('hidden', '');
     }
 
+    function setPerf(text) {
+        if (refs.perf && refs.perf.textContent !== text) {
+            refs.perf.textContent = text || '';
+        }
+    }
+
     return {
         root: el,
         update,
         toast,
         setPaused,
+        setPerf,
         destroy() {
             el.removeEventListener('click', onClick);
             if (_toastTimer) clearTimeout(_toastTimer);
