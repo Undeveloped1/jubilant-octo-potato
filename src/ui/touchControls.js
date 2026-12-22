@@ -1,8 +1,9 @@
 import './touchControls.css';
 
-const STICK_RADIUS = 52; // px of thumb travel for full deflection
+const DEFAULT_STICK_RADIUS = 56; // px of thumb travel for move stick
+const AIM_STICK_RADIUS = 72;     // larger travel for right aim stick so big thumbs can look around comfortably
 const STICK_DEADZONE = 0.14;
-const OUTER_PULL = 0.85;
+const FIRE_ARM_THRESHOLD = 0.65; // past 65% = armed red ring; release to fire, pull back to cancel
 
 /** Auto-enable on touch devices, or force with ?touch=1 (disable with ?touch=0). */
 export function shouldEnableTouchControls() {
@@ -40,7 +41,9 @@ class FloatingStick {
         this.baseY = 0;
         this.stickEl = zone.querySelector('.tc-stick');
         this.knobEl = zone.querySelector('.tc-stick-knob');
-        this._outer = false;
+        this.radius = opts.radius || DEFAULT_STICK_RADIUS;
+        this.fireThreshold = opts.fireThreshold || FIRE_ARM_THRESHOLD;
+        this._armed = false;
 
         this._down = this._down.bind(this);
         this._move = this._move.bind(this);
@@ -77,20 +80,23 @@ class FloatingStick {
         const dx = e.clientX - this.baseX;
         const dy = e.clientY - this.baseY;
         const dist = Math.hypot(dx, dy);
-        const clamped = Math.min(dist, STICK_RADIUS);
+        const clamped = Math.min(dist, this.radius);
         const kx = dist > 0.0001 ? (dx / dist) * clamped : 0;
         const ky = dist > 0.0001 ? (dy / dist) * clamped : 0;
         this._setKnob(kx, ky);
-        const nx = kx / STICK_RADIUS;
-        const ny = ky / STICK_RADIUS;
+        const nx = kx / this.radius;
+        const ny = ky / this.radius;
         const d = applyDeadzone(nx, ny);
         this._emit(d.x, d.y, d.magnitude);
 
-        if (this.opts.outerPull && this.opts.onOuterPull) {
-            const isOuter = d.magnitude >= OUTER_PULL;
-            if (isOuter !== this._outer) {
-                this._outer = isOuter;
-                this.opts.onOuterPull(isOuter);
+        if (this.opts.aimAndRelease) {
+            const isArmed = d.magnitude >= this.fireThreshold;
+            if (isArmed !== this._armed) {
+                this._armed = isArmed;
+                this.zone.classList.toggle('tc-fire-armed', isArmed);
+                if (isArmed && typeof navigator !== 'undefined' && navigator.vibrate) {
+                    try { navigator.vibrate(12); } catch (err) { /* ignore */ }
+                }
             }
         }
     }
@@ -98,14 +104,16 @@ class FloatingStick {
     _up(e) {
         if (this.pointerId === null || (e && e.pointerId !== this.pointerId)) return;
         if (e) e.preventDefault();
+        const shouldFireOnRelease = this.opts.aimAndRelease && this._armed;
         this.pointerId = null;
+        this._armed = false;
         this.zone.classList.remove('tc-active');
+        this.zone.classList.remove('tc-fire-armed');
         this._setKnob(0, 0);
-        this._emit(0, 0, 0);
-        if (this.opts.outerPull && this.opts.onOuterPull && this._outer) {
-            this._outer = false;
-            this.opts.onOuterPull(false);
+        if (shouldFireOnRelease && this.opts.onReleaseFire) {
+            this.opts.onReleaseFire();
         }
+        this._emit(0, 0, 0);
     }
 
     _setKnob(kx, ky) {
@@ -202,14 +210,18 @@ export function createTouchControls(handlers = {}) {
             <div class="tc-hint tc-hint-aim"></div>
             <div class="tc-stick tc-stick-aim">
                 <div class="tc-stick-base"></div>
+                <div class="tc-stick-ring"></div>
                 <div class="tc-stick-knob"></div>
             </div>
         </div>
+        <div class="tc-top-actions">
+            <button type="button" class="tc-pill tc-btn-inventory" data-action="toggleInventory">PACK</button>
+            <button type="button" class="tc-pill tc-btn-pause" data-action="pause">PAUSE</button>
+        </div>
         <div class="tc-buttons">
-            <button type="button" class="tc-btn tc-btn-fire" data-action="fire">FIRE</button>
-            <button type="button" class="tc-btn tc-btn-reload" data-action="reload">RELOAD</button>
-            <button type="button" class="tc-btn tc-btn-dodge" data-action="dodge">DODGE</button>
             <button type="button" class="tc-btn tc-btn-interact" data-action="interact">USE</button>
+            <button type="button" class="tc-btn tc-btn-dodge" data-action="dodge">DODGE</button>
+            <button type="button" class="tc-btn tc-btn-reload" data-action="reload">RELOAD</button>
         </div>
     `;
     document.body.appendChild(root);
@@ -219,27 +231,28 @@ export function createTouchControls(handlers = {}) {
     const aimZone = root.querySelector('.tc-zone-aim');
 
     const moveStick = new FloatingStick(moveZone, {
+        radius: DEFAULT_STICK_RADIUS,
         onChange: (x, y, mag) => { if (handlers.onMove) handlers.onMove(x, y, mag); }
     });
     cleanup.push(() => moveStick.destroy());
 
     const aimStick = new FloatingStick(aimZone, {
-        outerPull: true,
+        radius: AIM_STICK_RADIUS,
+        aimAndRelease: true,
+        fireThreshold: FIRE_ARM_THRESHOLD,
         onChange: (x, y, mag, active) => { if (handlers.onAim) handlers.onAim(x, y, mag, active); },
-        onOuterPull: (outer) => { if (handlers.onOuterPull) handlers.onOuterPull(outer); }
+        onReleaseFire: () => { if (handlers.onReleaseFire) handlers.onReleaseFire(); }
     });
     cleanup.push(() => aimStick.destroy());
 
-    const fireBtn = new TouchButton(
-        root.querySelector('.tc-btn-fire'),
-        'fire',
-        () => { if (handlers.onFire) handlers.onFire(true); },
-        () => { if (handlers.onFire) handlers.onFire(false); }
-    );
-    cleanup.push(() => fireBtn.destroy());
-
-    ['reload', 'dodge', 'interact'].forEach((action) => {
-        const btnEl = root.querySelector(`.tc-btn-${action}`);
+    [
+        ['reload', '.tc-btn-reload'],
+        ['dodge', '.tc-btn-dodge'],
+        ['interact', '.tc-btn-interact'],
+        ['toggleInventory', '.tc-btn-inventory'],
+        ['pause', '.tc-btn-pause']
+    ].forEach(([action, sel]) => {
+        const btnEl = root.querySelector(sel);
         if (!btnEl) return;
         const btn = new TouchButton(
             btnEl,

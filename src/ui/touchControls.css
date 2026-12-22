@@ -113,12 +113,85 @@
     box-sizing: border-box;
 }
 
+.tc-zone-aim .tc-stick-base {
+    width: 152px;
+    height: 152px;
+    margin-left: -76px;
+    margin-top: -76px;
+}
+
+/* Inner 65% fire-arm threshold ring on the right aim stick */
+.tc-stick-ring {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 98px;
+    height: 98px;
+    margin-left: -49px;
+    margin-top: -49px;
+    border-radius: 50%;
+    border: 1.5px dashed rgba(226, 164, 71, 0.55);
+    box-sizing: border-box;
+    pointer-events: none;
+    transition: border-color 80ms ease, box-shadow 80ms ease;
+}
+
+.tc-zone-aim.tc-fire-armed .tc-stick-base {
+    border-color: rgba(235, 78, 78, 0.92);
+    box-shadow: 0 0 22px rgba(217, 75, 75, 0.55);
+}
+
+.tc-zone-aim.tc-fire-armed .tc-stick-ring {
+    border-color: rgba(235, 78, 78, 0.95);
+    box-shadow: inset 0 0 12px rgba(217, 75, 75, 0.35);
+}
+
 .tc-zone-aim .tc-stick-knob {
     background: radial-gradient(circle at 35% 30%, #f4f1e6, var(--tc-text) 50%, #b9ad93 100%);
     border-color: rgba(226, 164, 71, 0.7);
 }
 
-/* Thumb action buttons (all >= 56px for comfortable 48px+ touch targets) */
+.tc-zone-aim.tc-fire-armed .tc-stick-knob {
+    background: radial-gradient(circle at 35% 30%, #ff9999, #e04848 55%, #8f1d28 100%);
+    border-color: #ffd0d0;
+}
+
+/* Top-right compact utility pills (PACK / PAUSE) — clear of aim thumb */
+.tc-top-actions {
+    position: absolute;
+    top: calc(10px + env(safe-area-inset-top, 0px));
+    right: calc(12px + env(safe-area-inset-right, 0px));
+    display: flex;
+    gap: 8px;
+    pointer-events: none;
+}
+
+.tc-pill {
+    pointer-events: auto;
+    touch-action: none;
+    min-width: 56px;
+    min-height: 44px;
+    padding: 0 12px;
+    border-radius: 4px;
+    border: 1.5px solid var(--tc-panel-border);
+    background: var(--tc-panel);
+    color: var(--tc-text);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+    -webkit-tap-highlight-color: transparent;
+}
+
+.tc-pill.tc-pressed {
+    background: rgba(226, 164, 71, 0.32);
+    border-color: var(--tc-amber);
+    transform: scale(0.95);
+}
+
+/* Thumb action buttons — tucked tight in bottom-right corner so middle-right stays open for aiming */
 .tc-buttons {
     position: absolute;
     right: 0;
@@ -136,15 +209,15 @@
     align-items: center;
     justify-content: center;
     box-sizing: border-box;
-    min-width: 56px;
-    min-height: 56px;
+    min-width: 54px;
+    min-height: 54px;
     padding: 0;
     border-radius: 50%;
     border: 2px solid var(--tc-panel-border);
     background: var(--tc-panel);
     color: var(--tc-text);
     font-family: inherit;
-    font-size: 15px;
+    font-size: 13px;
     font-weight: 700;
     letter-spacing: 0.06em;
     line-height: 1;
@@ -160,41 +233,21 @@
     border-color: var(--tc-amber);
 }
 
-.tc-btn-fire {
-    width: 82px;
-    height: 82px;
-    min-width: 82px;
-    min-height: 82px;
-    right: calc(20px + env(safe-area-inset-right, 0px));
-    bottom: calc(20px + env(safe-area-inset-bottom, 0px));
-    font-size: 18px;
-    border-color: rgba(217, 75, 75, 0.8);
-    background: rgba(158, 34, 52, 0.55);
-}
-
-.tc-btn-fire.tc-pressed {
-    background: rgba(217, 75, 75, 0.75);
-    border-color: #ff8080;
-}
-
-.tc-btn-reload {
-    width: 56px;
-    height: 56px;
-    min-width: 56px;
-    min-height: 56px;
-    right: calc(110px + env(safe-area-inset-right, 0px));
-    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
-    font-size: 12px;
-}
-
-.tc-btn-dodge {
+.tc-btn-interact {
     width: 60px;
     height: 60px;
     min-width: 60px;
     min-height: 60px;
-    right: calc(22px + env(safe-area-inset-right, 0px));
-    bottom: calc(110px + env(safe-area-inset-bottom, 0px));
-    font-size: 13px;
+    right: calc(16px + env(safe-area-inset-right, 0px));
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    border-color: rgba(226, 164, 71, 0.8);
+}
+
+.tc-btn-dodge {
+    width: 54px;
+    height: 54px;
+    right: calc(16px + env(safe-area-inset-right, 0px));
+    bottom: calc(84px + env(safe-area-inset-bottom, 0px));
     border-color: rgba(111, 143, 92, 0.75);
 }
 
@@ -203,14 +256,12 @@
     border-color: var(--tc-olive);
 }
 
-.tc-btn-interact {
-    width: 60px;
-    height: 60px;
-    min-width: 60px;
-    min-height: 60px;
-    right: calc(92px + env(safe-area-inset-right, 0px));
-    bottom: calc(88px + env(safe-area-inset-bottom, 0px));
-    font-size: 13px;
+.tc-btn-reload {
+    width: 54px;
+    height: 54px;
+    right: calc(84px + env(safe-area-inset-right, 0px));
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    font-size: 11px;
 }
 
 /* Compact landscape phones: keep targets >= 56px, tuck slightly tighter */

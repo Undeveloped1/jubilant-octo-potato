@@ -113,7 +113,7 @@ export class InputController {
             aimX: 0,
             aimY: 0,
             aimActive: false,
-            outerPull: false,
+            releaseFirePulse: false,
             fireButton: false
         };
         this._queued = {
@@ -183,11 +183,10 @@ export class InputController {
             this.touchControls = createTouchControls({
                 onMove: (x, y) => this.setTouchMove(x, y),
                 onAim: (x, y, magnitude, active) => this.setTouchAim(x, y, magnitude, active),
-                onOuterPull: (outer) => {
-                    if (outer && !this._touch.outerPull) this._firePressQueued = true;
-                    this._touch.outerPull = outer;
+                onReleaseFire: () => {
+                    this._firePressQueued = true;
+                    this._touch.releaseFirePulse = true;
                 },
-                onFire: (held) => this.setTouchFire(held),
                 onAction: (action) => this.queueAction(action)
             });
         }
@@ -202,7 +201,6 @@ export class InputController {
         this._touch.aimX = x;
         this._touch.aimY = y;
         this._touch.aimActive = !!active;
-        if (!active) this._touch.outerPull = false;
         if (active && magnitude > 0) {
             // InputController computes aimAngle from the stick vector; only update
             // it while there is a real direction so a neutral stick keeps the last aim.
@@ -276,10 +274,12 @@ export class InputController {
         f.aimAngle = aimAngle;
         f.isAiming = isAiming;
 
-        // --- Fire (held + press edge) ---
+        // --- Fire (held + press edge + aim-and-release pulse) ---
         const mouse = this.scene.input.mousePointer;
         const mouseHeld = !!(mouse && mouse.leftButtonDown && mouse.leftButtonDown());
-        const touchHeld = this._touch.fireButton || this._touch.outerPull;
+        const releasePulse = this._touch.releaseFirePulse;
+        this._touch.releaseFirePulse = false;
+        const touchHeld = this._touch.fireButton || releasePulse;
         const fireHeld = mouseHeld || touchHeld;
         const firePressed = this._firePressQueued;
         this._firePressQueued = false;
