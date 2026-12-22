@@ -41,6 +41,9 @@ import { KEYBOARD_CONTROLS } from './mainMenu.js';
  * (`onSave` → savePersistent + CONFIG.SAVE_KEY). No new save fields are
  * introduced, so old saves keep loading.
  *
+ *   MAP also carries the Suburbs Cul-de-Sac (Walkthrough) launcher which calls
+ *   opts.onSuburbsWalkthrough() so the scene can boot the architecture pass.
+ *
  * The pure model builders + actions are exported and unit-tested in node;
  * the DOM layer is a thin renderer over them.
  */
@@ -1936,6 +1939,13 @@ export function createHideoutRadio(opts = {}) {
                         <svg class="hr-map-roads" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${roadsSvg}</svg>
                         ${nodes}
                     </div>
+                    <div class="hr-walkthrough">
+                        <div class="hr-walkthrough-copy">
+                            <span class="hr-kicker">ARCHITECTURE WALKTHROUGH</span>
+                            <span class="hr-walkthrough-sub">All 9 Allen Edwin houses · 1F↔2F stairs · no enemies · no loot</span>
+                        </div>
+                        <button type="button" class="ui-btn ui-btn--primary hr-walkthrough-btn" data-action="suburbs-walkthrough">SUBURBS CUL-DE-SAC (WALKTHROUGH)</button>
+                    </div>
                 </section>
                 <section class="hr-panel hr-sector-detail" data-scroll="sector-detail" aria-label="Sector detail">
                     ${detailHtml}
@@ -2288,6 +2298,11 @@ export function createHideoutRadio(opts = {}) {
                     sound('click');
                     renderBody();
                 }
+                return;
+            }
+            case 'suburbs-walkthrough': {
+                sound('success');
+                if (typeof opts.onSuburbsWalkthrough === 'function') opts.onSuburbsWalkthrough();
                 return;
             }
             case 'deploy': {

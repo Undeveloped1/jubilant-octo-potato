@@ -12,6 +12,7 @@ import './mainMenu.css';
  * Callbacks (all optional):
  *   onContinue()               -> resume the saved run / open the Hideout
  *   onNewGame()                -> reset progress and start a fresh run
+ *   onSuburbs()                -> boot the Suburbs Cul-de-Sac walkthrough scene
  *   onExport()                 -> download save JSON
  *   onImport()                 -> open the save-file picker
  *   getSettings()              -> { masterVolume, sfxVolume, screenShake, hitIndicators }
@@ -102,6 +103,10 @@ export function createMainMenu(opts = {}) {
                 <button type="button" class="ui-btn ui-btn--danger mm-btn" data-action="new">
                     <span class="mm-btn-label">New Run</span>
                     <span class="mm-btn-meta">Wipes save · fresh start</span>
+                </button>
+                <button type="button" class="ui-btn mm-btn" data-action="suburbs">
+                    <span class="mm-btn-label">Suburbs Cul-de-Sac (Walkthrough)</span>
+                    <span class="mm-btn-meta">All 9 Allen Edwin houses · 1F↔2F stairs · no enemies</span>
                 </button>
                 <div class="mm-row">
                     <button type="button" class="ui-btn ui-btn--ghost mm-btn" data-action="settings">Settings</button>
@@ -337,6 +342,11 @@ export function createMainMenu(opts = {}) {
             if (refs.continueBtn.disabled) return;
             sound('click');
             if (typeof opts.onContinue === 'function') opts.onContinue();
+            return;
+        }
+        if (action === 'suburbs') {
+            sound('click');
+            if (typeof opts.onSuburbs === 'function') opts.onSuburbs();
             return;
         }
         if (action === 'new') {

@@ -125,6 +125,7 @@ import { InputController } from './inputController.js';
 import { createMainMenu } from './ui/mainMenu.js';
 import { createRaidHud, formatAmmo } from './ui/raidHud.js';
 import { createHideoutRadio, mapLegacyTab } from './ui/hideoutRadio.js';
+import { SuburbsScene } from './levels/suburbsScene.js';
 import {
   DUSK_VISION,
   getDuskAlpha,
@@ -1614,6 +1615,16 @@ class MainMenuScene extends Phaser.Scene {
             return;
         }
 
+        // Direct URL boot: /?level=suburbs → straight into the Cul-de-Sac walkthrough at Start X.
+        let levelParam = null;
+        try {
+            levelParam = new URLSearchParams(window.location.search).get('level');
+        } catch (e) { /* ignore */ }
+        if (levelParam === 'suburbs') {
+            this.scene.start('SuburbsScene');
+            return;
+        }
+
         this.input.on('pointerdown', () => sfx.resume());
 
         // HTML/CSS menu overlay owns the screen; keep a flat backdrop under it.
@@ -1623,6 +1634,7 @@ class MainMenuScene extends Phaser.Scene {
             getContinueInfo: () => this.getContinueInfo(),
             onContinue: () => this.continueRun(),
             onNewGame: () => this.startNewRun(),
+            onSuburbs: () => this.startSuburbsWalkthrough(),
             onExport: () => this.exportSave(),
             onImport: () => this.importSave(),
             getSettings: () => loadSettings(),
@@ -1683,6 +1695,11 @@ class MainMenuScene extends Phaser.Scene {
         } catch (e) {
             return { hasSave: false };
         }
+    }
+
+    startSuburbsWalkthrough() {
+        sfx.resume();
+        this.scene.start('SuburbsScene');
     }
 
     startNewRun() {
@@ -3264,6 +3281,9 @@ class HideoutScene extends Phaser.Scene {
             onMainMenu: () => {
                 sfx.menuClose();
                 this.scene.start('MainMenuScene');
+            },
+            onSuburbsWalkthrough: () => {
+                this.scene.start('SuburbsScene');
             },
             onSound: (kind) => {
                 sfx.resume();
@@ -15094,7 +15114,7 @@ const config = {
         default: 'arcade',
         arcade: { gravity: { y: 0 } }
     },
-    scene: [MainMenuScene, GameScene, HideoutScene],
+    scene: [MainMenuScene, GameScene, HideoutScene, SuburbsScene],
     // Responsive landscape: canvas fills the viewport (CSS 100vw/100dvh).
     // Scenes manage their own camera framing against the 800x600 design space
     // (see src/viewport.js).
