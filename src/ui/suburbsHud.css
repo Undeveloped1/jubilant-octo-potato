@@ -153,6 +153,47 @@
     color: #ffffff;
 }
 
+/* Progressive vitals row (HP pips + 9MM ammo readout, each hidden until unlocked) */
+.sh-vitals {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.sh-ammo {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 4px;
+    font-family: var(--font-mono);
+    font-size: 9px;
+    letter-spacing: 0.12em;
+    color: var(--muted);
+}
+
+.sh-ammo[hidden] {
+    display: none;
+}
+
+.sh-ammo-label {
+    color: #d8ccb4;
+    font-weight: 700;
+}
+
+.sh-ammo-val {
+    color: var(--amber-strong);
+    font-weight: 700;
+}
+
+.sh-ammo[data-tone="empty"] .sh-ammo-val {
+    color: #ff6961;
+}
+
+.sh-ammo[data-tone="reload"] .sh-ammo-val {
+    color: var(--amber);
+}
+
 /* Progressive HP pip strip (hidden until player takes first damage) */
 .sh-hp {
     display: inline-flex;

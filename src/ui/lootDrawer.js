@@ -55,6 +55,7 @@ export function containerInteractVerb(container) {
     if (!container) return 'SEARCH';
     if (container.locked) return container.verb || 'SEARCH';
     if (container.verb === 'BREAK IN' && !container.brokenIn) return 'BREAK IN';
+    if (container.verb === 'LOOT') return 'LOOT';
     return 'SEARCH';
 }
 

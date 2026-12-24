@@ -74,6 +74,7 @@ import {
     createPickupState,
     isPickupTaken,
     takePickup,
+    markFirearmEquipped,
     hudLoadout,
     pickupsForContext,
     resolvePickupPosition,
@@ -120,6 +121,20 @@ import {
     activeSlashProgress,
     stepPlayerDamage,
 } from './combat.js';
+import {
+    createDeadCopBody,
+    isDeadCopLooted,
+    findNearbyDeadCop,
+    deadCopPromptTarget,
+    createFirearmState,
+    equipPistol,
+    addReserveAmmo,
+    startReload,
+    stepReload,
+    fireShot,
+    activeTracerProgress,
+    buildAmmoHudModel,
+} from './firearm.js';
 import { isPointInVision } from '../vision.js';
 
 /* ------------------------------------------------------------------------- *\
@@ -234,6 +249,8 @@ export class SuburbsScene extends Phaser.Scene {
         this._crashSiteLabel = null;
         this.walkerState = createWalkerState(SUBURBS_CUL_DE_SAC.overworld.ambientSpawns);
         this.combatState = createCombatState();
+        this.deadCopBody = createDeadCopBody();
+        this.firearmState = createFirearmState();
         this.defeatedMarks = [];
         this._soundFlagLabels = [];
         this._lastAcousticToastMs = -9999;
@@ -277,24 +294,46 @@ export class SuburbsScene extends Phaser.Scene {
                 this._refreshContainerSprite(container);
             },
             onTake: (container, detail) => {
+                let equipRes = null;
                 if (detail && detail.item) {
+                    const qty = detail.qtyTaken || detail.item.qty || 1;
                     this.collectedLoot.push({
                         id: detail.item.id,
                         label: detail.item.label,
                         category: detail.item.category,
                         containerId: container.id,
                     });
-                    if (this.hud) this.hud.toast(`TAKEN · ${String(detail.item.label).toUpperCase()}`, 'info');
+                    equipRes = this._onLootItemTaken(detail.item, qty);
+                    if (this.hud) {
+                        if (equipRes && equipRes.equippedNow) {
+                            this.hud.toast(`PISTOL EQUIPPED · ${equipRes.loadedAdded} ROUNDS LOADED`, 'info');
+                        } else {
+                            this.hud.toast(`TAKEN · ${String(detail.item.label).toUpperCase()}`, 'info');
+                        }
+                    }
                 }
+                if (container === this.deadCopBody) this._lastFxDrawMs = -999;
                 this._refreshContainerSprite(container);
+                this._updateHud();
             },
             onTakeAll: (container, detail) => {
                 const items = (detail && detail.items) || [];
+                let equippedNow = false;
                 for (const it of items) {
                     this.collectedLoot.push({ id: it.id, label: it.label, category: it.category, containerId: container.id });
+                    const res = this._onLootItemTaken(it, it.qty || 1);
+                    if (res && res.equippedNow) equippedNow = true;
                 }
+                if (container === this.deadCopBody) this._lastFxDrawMs = -999;
                 this._refreshContainerSprite(container);
-                if (this.hud) this.hud.toast(`${String(container.label).toUpperCase()} — EMPTIED`, 'info');
+                if (this.hud) {
+                    if (equippedNow && container === this.deadCopBody) {
+                        this.hud.toast('DEAD OFFICER LOOTED · PISTOL + 9MM', 'info');
+                    } else {
+                        this.hud.toast(`${String(container.label).toUpperCase()} — EMPTIED`, 'info');
+                    }
+                }
+                this._updateHud();
             },
             onClose: (container) => {
                 if (container) this._refreshContainerSprite(container);
@@ -370,6 +409,8 @@ export class SuburbsScene extends Phaser.Scene {
         }
         this.walkerState = null;
         this.combatState = null;
+        this.deadCopBody = null;
+        this.firearmState = null;
         this.defeatedMarks = [];
         this.dead = false;
         if (this.labelLayer) {
@@ -513,10 +554,30 @@ export class SuburbsScene extends Phaser.Scene {
             this._handleInteract();
         }
 
-        // --- Melee swing (desktop KeyE / mouse / touch aim-and-release while bat equipped) ---
+        // --- Timed firearm reload ---
         const nowMs = this._clock * 1000;
         const loadout = hudLoadout(this.pickupState);
-        if (frame.melee || frame.firePressed) {
+        if (this.firearmState && this.firearmState.reloading) {
+            const rel = stepReload(this.firearmState, dt);
+            if (rel.completed && this.hud) {
+                this.hud.toast(`RELOADED · ${rel.loaded} / ${rel.reserve}`, 'info');
+            }
+        }
+
+        // --- Reload (R / touch RELOAD pill) ---
+        if (frame.reload && loadout.hasFirearm) {
+            this._handleFirearmReload();
+        }
+
+        // --- Combat: firearm (armed) vs melee swing ---
+        if (loadout.hasFirearm) {
+            if (frame.fire || frame.firePressed) {
+                this._handleFirearmShot(loadout, nowMs);
+            }
+            if (frame.melee) {
+                this._handleMeleeSwing(loadout, nowMs, { allowWithFirearm: true });
+            }
+        } else if (frame.melee || frame.firePressed) {
             this._handleMeleeSwing(loadout, nowMs);
         }
 
@@ -679,6 +740,15 @@ export class SuburbsScene extends Phaser.Scene {
                 target: pickupPromptTarget(pickupHit.pickup),
             };
         }
+        const copHit = findNearbyDeadCop(this.deadCopBody, this.pos.x, this.pos.y);
+        if (copHit && (!best || copHit.dist < best.dist)) {
+            best = {
+                type: 'body',
+                item: copHit.body,
+                dist: copHit.dist,
+                target: deadCopPromptTarget(copHit.body),
+            };
+        }
         const carriedExt = countCarriedExtinguishers(this.collectedLoot);
         if (carriedExt > 0) {
             const fireHit = findNearbyFireStage(this.fireBarrierState, this.pos.x, this.pos.y);
@@ -779,7 +849,64 @@ export class SuburbsScene extends Phaser.Scene {
         this.interactPrompt.setTarget(this._currentInteractTarget());
     }
 
-    _handleMeleeSwing(loadout, nowMs) {
+    _onLootItemTaken(item, qty = 1) {
+        if (!item || !this.firearmState) return null;
+        if (item.id === 'pistol') {
+            const res = equipPistol(this.firearmState);
+            this.pickupState = markFirearmEquipped(this.pickupState);
+            this._syncHudLoadout();
+            this._lastFxDrawMs = -999;
+            return res;
+        }
+        if (item.id === 'ammo_9mm') {
+            const added = Math.max(0, Math.floor(Number(qty) || 1));
+            addReserveAmmo(this.firearmState, added);
+            return { ammoAdded: added };
+        }
+        return null;
+    }
+
+    _handleFirearmReload() {
+        if (!this.firearmState || !this.combatState || isDead(this.combatState)) return;
+        const res = startReload(this.firearmState);
+        if (!this.hud) return;
+        if (res.started) {
+            this.hud.toast('RELOADING…', 'info');
+        } else if (res.reason === 'no_reserve') {
+            this.hud.toast('NO SPARE 9MM AMMO', 'warn');
+        }
+    }
+
+    _handleFirearmShot(loadout, nowMs) {
+        if (!this.firearmState || !this.combatState || isDead(this.combatState)) return;
+        const sightRects = this.mode === 'overworld'
+            ? this.overworldGeom.sightRects
+            : (this.geom && this.geom.wallRects) || [];
+        const res = fireShot(this.firearmState, {
+            playerPos: this.pos,
+            aimAngle: this.aimAngle,
+            loadout,
+            walkerState: this.mode === 'overworld' ? this.walkerState : null,
+            combatState: this.combatState,
+            sightRects,
+            nowMs,
+            emitNoise: (nx, ny, radius, loud) => this._emitNoisePulse(nx, ny, radius, loud),
+        });
+        if (res.dryClick) {
+            if (this.hud) {
+                this.hud.toast(res.needsReload ? 'CLICK · EMPTY MAG — RELOAD' : 'CLICK · OUT OF AMMO', 'warn');
+            }
+            return;
+        }
+        if (!res.fired) return;
+        this._lastFxDrawMs = -999;
+        if (res.killed && res.hit) {
+            this.defeatedMarks.push({ x: res.hit.x, y: res.hit.y, radius: res.hit.radius || 11 });
+            if (this.defeatedMarks.length > 16) this.defeatedMarks.shift();
+        }
+    }
+
+    _handleMeleeSwing(loadout, nowMs, opts = {}) {
         if (!this.combatState || isDead(this.combatState)) return;
         const res = performMeleeSwing(this.combatState, {
             playerPos: this.pos,
@@ -789,6 +916,7 @@ export class SuburbsScene extends Phaser.Scene {
             nowMs,
             geom: this.mode === 'overworld' ? this.overworldGeom : null,
             emitNoise: (nx, ny, radius, loud) => this._emitNoisePulse(nx, ny, radius, loud),
+            allowWithFirearm: !!opts.allowWithFirearm,
         });
         if (!res.swung) return;
         this._lastFxDrawMs = -999;
@@ -823,6 +951,7 @@ export class SuburbsScene extends Phaser.Scene {
             const hit = this._findOverworldInteractable();
             if (!hit) return;
             if (hit.type === 'pickup') this._interactPickup(hit.item);
+            else if (hit.type === 'body') this._interactBody(hit.item);
             else if (hit.type === 'fire') this._interactFireStage(hit.item);
             else if (hit.type === 'exit') this._interactZoneExit();
             else if (hit.type === 'portal') this._enterHouse(hit.item.house, hit.item.exit);
@@ -940,6 +1069,15 @@ export class SuburbsScene extends Phaser.Scene {
         } else if (this.hud) {
             this.hud.toast(`${String(opened.label).toUpperCase()} — OPENED`, 'info');
         }
+    }
+
+    /** Loot a corpse (e.g. dead officer on the crash strip) via the shared drawer. */
+    _interactBody(body) {
+        if (!body) return;
+        markContainerOpened(body);
+        if (this.lootDrawer) this.lootDrawer.open(body);
+        this._lastPrompt = '';
+        this._updateHud();
     }
 
     /** Search / Break In / Unlock a container → open the bottom-sheet loot drawer. */
@@ -1149,25 +1287,31 @@ export class SuburbsScene extends Phaser.Scene {
         if (this.hud.setHealth && this.combatState) {
             this.hud.setHealth(buildHealthHudModel(this.combatState));
         }
+        if (this.hud.setAmmo && this.firearmState) {
+            this.hud.setAmmo(buildAmmoHudModel(this.firearmState, hudLoadout(this.pickupState)));
+        }
         if (this.hud.setDamageFlash && this.combatState) {
             this.hud.setDamageFlash(isDamageFlashActive(this.combatState, this._clock * 1000));
         }
         if (this.mode === 'overworld') {
             const near = findNearbyOverworldPortal(this.pos.x, this.pos.y);
             const nearPickup = !near ? findNearbyPickup(this._pickupContext(), this.pos.x, this.pos.y, this.pickupState) : null;
-            const nearExit = !near && !nearPickup ? findNearbyExitGate(this.fireBarrierState, this.pos.x, this.pos.y) : null;
-            const nearFire = !near && !nearPickup && !nearExit && countCarriedExtinguishers(this.collectedLoot) > 0
+            const nearBody = !near && !nearPickup ? findNearbyDeadCop(this.deadCopBody, this.pos.x, this.pos.y) : null;
+            const nearExit = !near && !nearPickup && !nearBody ? findNearbyExitGate(this.fireBarrierState, this.pos.x, this.pos.y) : null;
+            const nearFire = !near && !nearPickup && !nearBody && !nearExit && countCarriedExtinguishers(this.collectedLoot) > 0
                 ? findNearbyFireStage(this.fireBarrierState, this.pos.x, this.pos.y)
                 : null;
             const sub = near
                 ? `${near.house} · ${near.exit.toUpperCase()} DOOR · ${near.template.toUpperCase()}`
                 : (nearPickup
                     ? `OVERWORLD · ${nearPickup.pickup.label.toUpperCase()}`
-                    : (nearExit
-                        ? 'SOUTH EXIT · ROAD TO ZONE 2 OPEN'
-                        : (nearFire
-                            ? 'PLANE CRASH · JET-FUEL FIRE'
-                            : 'OVERWORLD · START X · WATCH SIGHTLINES & SOUND')));
+                    : (nearBody
+                        ? 'CRASH STRIP · DEAD OFFICER'
+                        : (nearExit
+                            ? 'SOUTH EXIT · ROAD TO ZONE 2 OPEN'
+                            : (nearFire
+                                ? 'PLANE CRASH · JET-FUEL FIRE'
+                                : 'OVERWORLD · START X · WATCH SIGHTLINES & SOUND'))));
             this.hud.update({ title: 'SUBURBS CUL-DE-SAC', sub });
         } else {
             const room = roomAtPixel(this.geom, this.pos.x, this.pos.y);
@@ -2338,13 +2482,15 @@ export class SuburbsScene extends Phaser.Scene {
                     }
                 }
 
-                // --- subtle non-gore ground marks + L01 walkers & proximity sound flags
+                // --- dead officer placeholder, subtle ground marks, walkers & proximity sound flags
+                this._drawDeadCopBody(fx, time);
                 this._drawDefeatedMarks(fx);
                 this._drawWalkersAndSoundFlags(fx, time, nowMs);
             }
 
-            // --- melee bat slash arc (overworld + indoors)
+            // --- melee bat slash arc + pistol tracer (overworld + indoors)
             this._drawMeleeSlash(fx, nowMs);
+            this._drawFirearmTracer(fx, nowMs);
         }
 
         // --- two-layer raycast vision cone (single 32-ray pass + pose cache; inner cone derived cheaply)
@@ -2434,6 +2580,78 @@ export class SuburbsScene extends Phaser.Scene {
         pg.fillCircle(x, y, PLAYER_RADIUS * 0.52);
         pg.lineStyle(3, 0xf4e9d4, 0.9);
         pg.lineBetween(x, y, x + Math.cos(this.aimAngle) * 18, y + Math.sin(this.aimAngle) * 18);
+    }
+
+    _drawDeadCopBody(fx, time) {
+        const body = this.deadCopBody;
+        if (!body) return;
+        const x = body.x;
+        const y = body.y;
+        const cos = Math.cos(body.facing || 0);
+        const sin = Math.sin(body.facing || 0);
+        const px = -sin;
+        const py = cos;
+        const looted = isDeadCopLooted(body);
+        const alpha = looted ? 0.55 : 0.92;
+
+        // Ground shadow
+        fx.fillStyle(0x0c1018, 0.55 * alpha);
+        fx.fillEllipse(x, y + 3, 38, 18);
+
+        // Prone navy uniform legs + torso
+        fx.fillStyle(0x26344a, alpha);
+        fx.fillCircle(x - cos * 11, y - sin * 11, 7);
+        fx.fillCircle(x - cos * 3, y - sin * 3, 8.5);
+        fx.fillStyle(0x1f2b3d, alpha);
+        fx.fillCircle(x + cos * 5, y + sin * 5, 8);
+
+        // Shoulders/arms tint
+        fx.fillStyle(0x324561, alpha);
+        fx.fillCircle(x + cos * 4 + px * 6, y + sin * 4 + py * 6, 4.5);
+        fx.fillCircle(x + cos * 4 - px * 6, y + sin * 4 - py * 6, 4.5);
+
+        // Pale head + dark hair/collar
+        fx.fillStyle(0xc8bfa8, alpha);
+        fx.fillCircle(x + cos * 13, y + sin * 13, 5.5);
+
+        // Subtle badge glint on chest
+        fx.fillStyle(PAL.amber, 0.85 * alpha);
+        fx.fillCircle(x + cos * 6 + px * 2.5, y + sin * 6 + py * 2.5, 1.8);
+
+        // Gentle pulsing amber holster glint while still carrying pistol/ammo
+        if (!looted) {
+            const pulse = 0.65 + 0.35 * Math.sin(time * 0.006);
+            fx.fillStyle(PAL.amberHot, 0.22 * pulse);
+            fx.fillCircle(x - cos * 2 - px * 7, y - sin * 2 - py * 7, 11);
+            fx.lineStyle(1.5, PAL.amber, 0.72 * pulse);
+            fx.strokeCircle(x, y, 22 + 3 * pulse);
+            fx.fillStyle(PAL.amberHot, 0.92);
+            fx.fillCircle(x - cos * 2 - px * 7, y - sin * 2 - py * 7, 3);
+        }
+    }
+
+    _drawFirearmTracer(fx, nowMs) {
+        if (!this.firearmState || !this.firearmState.activeTracer) return;
+        const tracer = this.firearmState.activeTracer;
+        const prog = activeTracerProgress(tracer, nowMs);
+        if (!prog) {
+            this.firearmState.activeTracer = null;
+            return;
+        }
+        const alpha = prog.alpha;
+        // Muzzle flash
+        fx.fillStyle(PAL.amberHot, 0.85 * alpha);
+        fx.fillCircle(tracer.x1, tracer.y1, 9 * alpha + 2);
+        // Bullet tracer line
+        fx.lineStyle(3, PAL.amber, 0.55 * alpha);
+        fx.lineBetween(tracer.x1, tracer.y1, tracer.x2, tracer.y2);
+        fx.lineStyle(1.5, 0xf4e9d4, 0.92 * alpha);
+        fx.lineBetween(tracer.x1, tracer.y1, tracer.x2, tracer.y2);
+        // Impact spark ring
+        if (tracer.hit) {
+            fx.lineStyle(2, PAL.amberHot, 0.85 * alpha);
+            fx.strokeCircle(tracer.x2, tracer.y2, 6 + 10 * prog.t);
+        }
     }
 
     _drawDefeatedMarks(fx) {

@@ -184,7 +184,22 @@ export function takePickup(state, id, pickups = TUTORIAL_PICKUPS) {
     const prevTaken = base instanceof Set
         ? Object.fromEntries([...base].map((k) => [k, true]))
         : (base.taken && typeof base.taken === 'object' ? base.taken : {});
-    return { taken: { ...prevTaken, [id]: true } };
+    const next = { taken: { ...prevTaken, [id]: true } };
+    if (base.hasFirearm) next.hasFirearm = true;
+    return next;
+}
+
+/**
+ * Pure immutable state update: mark a firearm as equipped (from a looted body
+ * or container such as a bedroom safe) without altering taken pickup IDs.
+ */
+export function markFirearmEquipped(state) {
+    const base = state || createPickupState();
+    if (base && base.hasFirearm) return base;
+    const prevTaken = base instanceof Set
+        ? Object.fromEntries([...base].map((k) => [k, true]))
+        : (base.taken && typeof base.taken === 'object' ? base.taken : {});
+    return { ...base, taken: { ...prevTaken }, hasFirearm: true };
 }
 
 /** Derive progressive-HUD loadout flags from taken pickups. */
@@ -200,6 +215,7 @@ export function hudLoadout(state, pickups = TUTORIAL_PICKUPS) {
         else if (p.onPickup === 'equip_firearm') hasFirearm = true;
         else if (p.onPickup === 'equip_headset') hasHeadset = true;
     }
+    if (state && (state.hasFirearm || isPickupTaken(state, 'pistol'))) hasFirearm = true;
     return { hasPack, hasMelee, hasFirearm, hasHeadset };
 }
 
@@ -302,6 +318,7 @@ export default {
     createPickupState,
     isPickupTaken,
     takePickup,
+    markFirearmEquipped,
     hudLoadout,
     pickupsForContext,
     resolvePickupPosition,

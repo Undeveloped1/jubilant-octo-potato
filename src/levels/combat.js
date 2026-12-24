@@ -160,9 +160,9 @@ export function isPointInMeleeArc(
     return Math.abs(diff) <= halfArcRad;
 }
 
-export function canSwingMelee(state, loadout, nowMs = 0) {
+export function canSwingMelee(state, loadout, nowMs = 0, opts = {}) {
     if (!state || isDead(state)) return false;
-    if (!loadout || !loadout.hasMelee || loadout.hasFirearm) return false;
+    if (!loadout || !loadout.hasMelee || (loadout.hasFirearm && !opts.allowWithFirearm)) return false;
     return (nowMs - state.lastSwingMs) >= COMBAT_TUNING.melee.cooldownMs;
 }
 
@@ -197,9 +197,10 @@ export function performMeleeSwing(combatState, ctx = {}) {
         bounds = null,
         emitNoise = null,
         multiHit = COMBAT_TUNING.melee.multiHit,
+        allowWithFirearm = false,
     } = ctx;
 
-    if (!playerPos || !canSwingMelee(combatState, loadout, nowMs)) return empty;
+    if (!playerPos || !canSwingMelee(combatState, loadout, nowMs, { allowWithFirearm })) return empty;
 
     const melee = COMBAT_TUNING.melee;
     combatState.lastSwingMs = nowMs;

@@ -24,10 +24,16 @@ export function createSuburbsHud(opts = {}) {
                 <span class="sh-kicker" data-ref="kicker">SUBURBS WALKTHROUGH · H1 SLICE</span>
                 <span class="sh-title" data-ref="title">SUBURBS CUL-DE-SAC</span>
                 <span class="sh-sub" data-ref="sub">OVERWORLD · START X</span>
-                <div class="sh-hp" data-ref="hp" hidden aria-label="Health">
-                    <span class="sh-hp-label">HP</span>
-                    <span class="sh-hp-pips" data-ref="hpPips"></span>
-                    <span class="sh-hp-val" data-ref="hpVal"></span>
+                <div class="sh-vitals">
+                    <div class="sh-hp" data-ref="hp" hidden aria-label="Health">
+                        <span class="sh-hp-label">HP</span>
+                        <span class="sh-hp-pips" data-ref="hpPips"></span>
+                        <span class="sh-hp-val" data-ref="hpVal"></span>
+                    </div>
+                    <div class="sh-ammo" data-ref="ammo" hidden aria-label="Ammo">
+                        <span class="sh-ammo-label">9MM</span>
+                        <span class="sh-ammo-val" data-ref="ammoVal"></span>
+                    </div>
                 </div>
             </div>
             <div class="sh-right">
@@ -80,6 +86,8 @@ export function createSuburbsHud(opts = {}) {
         hp: el.querySelector('[data-ref="hp"]'),
         hpPips: el.querySelector('[data-ref="hpPips"]'),
         hpVal: el.querySelector('[data-ref="hpVal"]'),
+        ammo: el.querySelector('[data-ref="ammo"]'),
+        ammoVal: el.querySelector('[data-ref="ammoVal"]'),
         dmg: el.querySelector('[data-ref="dmg"]'),
         prompt: el.querySelector('[data-ref="prompt"]'),
         perf: el.querySelector('[data-ref="perf"]'),
@@ -92,6 +100,7 @@ export function createSuburbsHud(opts = {}) {
     let _toastTimer = null;
     let _lastKey = '';
     let _lastHealthKey = '';
+    let _lastAmmoKey = '';
     let _damageFlash = false;
     let _completeVisible = false;
     let _deadVisible = false;
@@ -191,6 +200,26 @@ export function createSuburbsHud(opts = {}) {
         if (refs.hpVal) refs.hpVal.textContent = `${cur}/${max}`;
     }
 
+    function setAmmo(state = {}) {
+        if (!refs.ammo) return;
+        const show = !!state.visible;
+        const cur = Math.max(0, Number(state.loaded) || 0);
+        const res = Math.max(0, Number(state.reserve) || 0);
+        const reloading = !!state.reloading;
+        const text = state.text != null ? String(state.text) : (reloading ? 'RELOADING…' : `${cur} / ${res}`);
+        const key = `${show ? 1 : 0}|${cur}|${res}|${reloading ? 1 : 0}|${text}`;
+        if (key === _lastAmmoKey) return;
+        _lastAmmoKey = key;
+
+        if (!show) {
+            refs.ammo.setAttribute('hidden', '');
+            return;
+        }
+        refs.ammo.removeAttribute('hidden');
+        refs.ammo.dataset.tone = reloading ? 'reload' : (cur <= 0 ? 'empty' : 'ok');
+        if (refs.ammoVal) refs.ammoVal.textContent = text;
+    }
+
     function setDamageFlash(active) {
         const next = !!active;
         if (!refs.dmg || next === _damageFlash) return;
@@ -219,6 +248,7 @@ export function createSuburbsHud(opts = {}) {
         setPaused,
         setComplete,
         setHealth,
+        setAmmo,
         setDamageFlash,
         setDead,
         setPerf,
