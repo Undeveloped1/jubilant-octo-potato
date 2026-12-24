@@ -1,0 +1,280 @@
+/* Touch twin-stick overlay — floats above the Phaser canvas, below future HTML HUD layers. */
+
+:root {
+    --tc-amber: #e2a447;
+    --tc-amber-strong: #ffc266;
+    --tc-olive: #6f8f5c;
+    --tc-panel: rgba(16, 19, 24, 0.72);
+    --tc-panel-border: rgba(226, 164, 71, 0.42);
+    --tc-text: #f1e6cf;
+}
+
+.tc-root {
+    position: fixed;
+    inset: 0;
+    z-index: 900;
+    pointer-events: none;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    font-family: 'Barlow Condensed', 'Arial Narrow', Arial, sans-serif;
+}
+
+.tc-zone {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    pointer-events: auto;
+    touch-action: none;
+    background: transparent;
+}
+
+.tc-zone-move {
+    left: 0;
+    width: 50%;
+}
+
+.tc-zone-aim {
+    right: 0;
+    width: 50%;
+}
+
+/* Faint resting hints so players know where the floating sticks live */
+.tc-hint {
+    position: absolute;
+    border-radius: 50%;
+    border: 2px dashed rgba(241, 230, 207, 0.18);
+    pointer-events: none;
+    transition: opacity 120ms ease;
+}
+
+.tc-hint-move {
+    left: calc(74px + env(safe-area-inset-left, 0px));
+    bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+    width: 104px;
+    height: 104px;
+}
+
+.tc-hint-aim {
+    right: calc(120px + env(safe-area-inset-right, 0px));
+    bottom: calc(112px + env(safe-area-inset-bottom, 0px));
+    width: 104px;
+    height: 104px;
+}
+
+.tc-zone.tc-active .tc-hint {
+    opacity: 0;
+}
+
+/* Floating stick base + knob, positioned at the touch-down point */
+.tc-stick {
+    position: absolute;
+    left: -9999px;
+    top: -9999px;
+    width: 0;
+    height: 0;
+    opacity: 0;
+    transition: opacity 80ms ease;
+    pointer-events: none;
+}
+
+.tc-zone.tc-active .tc-stick {
+    opacity: 1;
+}
+
+.tc-stick-base {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 118px;
+    height: 118px;
+    margin-left: -59px;
+    margin-top: -59px;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(16, 19, 24, 0.35) 0%, rgba(16, 19, 24, 0.62) 70%, rgba(16, 19, 24, 0.78) 100%);
+    border: 2px solid var(--tc-panel-border);
+    box-shadow: 0 0 18px rgba(0, 0, 0, 0.45);
+    box-sizing: border-box;
+}
+
+.tc-stick-knob {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 52px;
+    height: 52px;
+    margin-left: 0;
+    margin-top: 0;
+    transform: translate(-50%, -50%);
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, var(--tc-amber-strong), var(--tc-amber) 55%, #a86f2b 100%);
+    border: 2px solid rgba(255, 240, 214, 0.55);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+    box-sizing: border-box;
+}
+
+.tc-zone-aim .tc-stick-base {
+    width: 152px;
+    height: 152px;
+    margin-left: -76px;
+    margin-top: -76px;
+}
+
+/* Inner 65% fire-arm threshold ring on the right aim stick */
+.tc-stick-ring {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 98px;
+    height: 98px;
+    margin-left: -49px;
+    margin-top: -49px;
+    border-radius: 50%;
+    border: 1.5px dashed rgba(226, 164, 71, 0.55);
+    box-sizing: border-box;
+    pointer-events: none;
+    transition: border-color 80ms ease, box-shadow 80ms ease;
+}
+
+.tc-zone-aim.tc-fire-armed .tc-stick-base {
+    border-color: rgba(235, 78, 78, 0.92);
+    box-shadow: 0 0 22px rgba(217, 75, 75, 0.55);
+}
+
+.tc-zone-aim.tc-fire-armed .tc-stick-ring {
+    border-color: rgba(235, 78, 78, 0.95);
+    box-shadow: inset 0 0 12px rgba(217, 75, 75, 0.35);
+}
+
+.tc-zone-aim .tc-stick-knob {
+    background: radial-gradient(circle at 35% 30%, #f4f1e6, var(--tc-text) 50%, #b9ad93 100%);
+    border-color: rgba(226, 164, 71, 0.7);
+}
+
+.tc-zone-aim.tc-fire-armed .tc-stick-knob {
+    background: radial-gradient(circle at 35% 30%, #ff9999, #e04848 55%, #8f1d28 100%);
+    border-color: #ffd0d0;
+}
+
+/* Top-right compact utility pills (PACK / PAUSE) — clear of aim thumb */
+.tc-top-actions {
+    position: absolute;
+    top: calc(10px + env(safe-area-inset-top, 0px));
+    right: calc(12px + env(safe-area-inset-right, 0px));
+    display: flex;
+    gap: 8px;
+    pointer-events: none;
+}
+
+.tc-pill {
+    pointer-events: auto;
+    touch-action: none;
+    min-width: 56px;
+    min-height: 44px;
+    padding: 0 12px;
+    border-radius: 4px;
+    border: 1.5px solid var(--tc-panel-border);
+    background: var(--tc-panel);
+    color: var(--tc-text);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+    -webkit-tap-highlight-color: transparent;
+}
+
+.tc-pill.tc-pressed {
+    background: rgba(226, 164, 71, 0.32);
+    border-color: var(--tc-amber);
+    transform: scale(0.95);
+}
+
+/* Thumb action buttons — tucked tight in bottom-right corner so middle-right stays open for aiming */
+.tc-buttons {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: 0;
+    height: 0;
+    pointer-events: none;
+}
+
+.tc-btn {
+    position: absolute;
+    pointer-events: auto;
+    touch-action: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    min-width: 54px;
+    min-height: 54px;
+    padding: 0;
+    border-radius: 50%;
+    border: 2px solid var(--tc-panel-border);
+    background: var(--tc-panel);
+    color: var(--tc-text);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    line-height: 1;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+    -webkit-tap-highlight-color: transparent;
+    transition: transform 60ms ease, background-color 80ms ease, border-color 80ms ease;
+}
+
+.tc-btn.tc-pressed {
+    transform: scale(0.92);
+    background: rgba(226, 164, 71, 0.32);
+    border-color: var(--tc-amber);
+}
+
+/* Bottom-right stays minimal: DODGE in the corner, RELOAD beside it when armed. */
+.tc-btn-dodge {
+    width: 58px;
+    height: 58px;
+    right: calc(16px + env(safe-area-inset-right, 0px));
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    border-color: rgba(111, 143, 92, 0.75);
+}
+
+.tc-btn-dodge.tc-pressed {
+    background: rgba(111, 143, 92, 0.45);
+    border-color: var(--tc-olive);
+}
+
+.tc-btn-reload {
+    width: 54px;
+    height: 54px;
+    right: calc(86px + env(safe-area-inset-right, 0px));
+    bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+    font-size: 11px;
+}
+
+.tc-btn[hidden] {
+    display: none;
+}
+
+.tc-pill[hidden] {
+    display: none;
+}
+
+/* Compact landscape phones: keep targets >= 56px, tuck slightly tighter */
+@media (max-height: 430px) {
+    .tc-hint-move {
+        left: calc(58px + env(safe-area-inset-left, 0px));
+        bottom: calc(58px + env(safe-area-inset-bottom, 0px));
+        width: 92px;
+        height: 92px;
+    }
+    .tc-hint-aim {
+        right: calc(112px + env(safe-area-inset-right, 0px));
+        bottom: calc(104px + env(safe-area-inset-bottom, 0px));
+        width: 92px;
+        height: 92px;
+    }
+}

@@ -110,12 +110,717 @@ import {
   ensureLimbVisStats,
   cureInfectionOnStats,
 } from './medical.js';
-import { renderInventoryPanel as renderSharedInventoryPanel } from './invUi.js';
+import { createInventoryOverlay } from './ui/inventoryOverlay.js';
 import {
   createRaidInvCtx,
   createHideoutInvCtx,
   ensureInvCtx,
 } from './invUiContext.js';
+import {
+  installFixedStageCamera,
+  installGameStage,
+  withUiLayer,
+} from './viewport.js';
+import { InputController } from './inputController.js';
+import { createMainMenu } from './ui/mainMenu.js';
+import { createRaidHud, formatAmmo } from './ui/raidHud.js';
+import { createInteractPrompt } from './ui/interactPrompt.js';
+import { createHideoutRadio, mapLegacyTab } from './ui/hideoutRadio.js';
+import { SuburbsScene } from './levels/suburbsScene.js';
+import {
+  DUSK_VISION,
+  getDuskAlpha,
+  hasHeadset,
+  getHearingRadius,
+  computeVisionPolygon,
+  isPointInVision,
+  acousticProfile,
+  acousticLabelFor,
+} from './vision.js';
+
+// =============================================================================
+// SUBURBAN DUSK WORLD ART — procedural textures, tints, wall/decals/props config
+// =============================================================================
+const WALL_TILE = 32;
+const WALL_DEPTH = 7;
+const PROP_DEPTH = 5;
+const DECAL_DEPTH = 2;
+const GROUND_SHADOW_DEPTH = 9;
+const PLAYER_DISPLAY_SCALE = 1.42;
+const ENEMY_DISPLAY_SCALE = {
+    walker: 1.45, leaper: 1.4, bandit: 1.35, spitter: 1.4,
+    exploder: 1.45, boss: 2.0, necromancer: 1.65
+};
+const FLOOR_TINTS = {
+    floor_grass: 0x8b9c8b,
+    floor_apt: 0xa39693,
+    floor_roof: 0x8e96a6,
+    floor_sewer: 0x9c948a,
+    floor_hospital: 0xa8b0aa
+};
+const DUSK_PROPS = {
+    store: ['prop_store_0', 'prop_store_1', 'prop_store_2'],
+    car: ['prop_car_0', 'prop_car_1', 'prop_car_2']
+};
+const DUSK_PROP_KEYS = [
+    'prop_sidewalk', 'prop_hedge', 'prop_van', 'prop_streetlamp', 'prop_church',
+    'prop_tombstone', 'prop_vent', 'prop_skylight', 'prop_barrel', 'prop_dumpster',
+    'prop_mailbox', 'prop_hydrant', 'prop_planter', 'prop_apt_bench', 'prop_shelf',
+    'prop_counter', 'prop_lamp_indoor', 'prop_bed', 'prop_fountain', 'prop_grate'
+];
+const DECAL_TEXTURE_KEYS = {
+    blood: ['decal_blood_0', 'decal_blood_1', 'decal_blood_2'],
+    shell: ['decal_shell'],
+    scorch: ['decal_scorch']
+};
+
+function _duskRng(seed) {
+    let s = (seed >>> 0) || 1;
+    return () => {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        return s / 4294967296;
+    };
+}
+
+function _paintRoundRect(ctx, x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rr);
+    ctx.arcTo(x + w, y + h, x, y + h, rr);
+    ctx.arcTo(x, y + h, x, y, rr);
+    ctx.arcTo(x, y, x + w, y, rr);
+    ctx.closePath();
+}
+
+/** Draw every procedural world texture once (props, decals, ground shadows). */
+function ensureSuburbanDuskWorldTextures(scene) {
+    const canvas = (key, w, h, draw) => {
+        if (scene.textures.exists(key)) return;
+        const tex = scene.textures.createCanvas(key, w, h);
+        const ctx = tex.getContext();
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        draw(ctx, w, h);
+        tex.refresh();
+    };
+
+    // ---- Color-grade bright Kenney tiles toward muted Suburban Dusk twilight ----
+    const gradeTexture = (srcKey, dstKey, sat, mul, add) => {
+        if (scene.textures.exists(dstKey) || !scene.textures.exists(srcKey)) return;
+        const srcTex = scene.textures.get(srcKey);
+        const img = srcTex.getSourceImage ? srcTex.getSourceImage() : null;
+        if (!img || !img.width || !img.height) return;
+        const tex = scene.textures.createCanvas(dstKey, img.width, img.height);
+        const ctx = tex.getContext();
+        ctx.drawImage(img, 0, 0);
+        let imgData;
+        try { imgData = ctx.getImageData(0, 0, img.width, img.height); } catch (e) { tex.refresh(); return; }
+        const data = imgData.data;
+        for (let i = 0; i < data.length; i += 4) {
+            const r = data[i], g = data[i + 1], b = data[i + 2];
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            const nr = (lum + (r - lum) * sat) * mul[0] + add[0];
+            const ng = (lum + (g - lum) * sat) * mul[1] + add[1];
+            const nb = (lum + (b - lum) * sat) * mul[2] + add[2];
+            data[i] = Math.max(0, Math.min(255, nr));
+            data[i + 1] = Math.max(0, Math.min(255, ng));
+            data[i + 2] = Math.max(0, Math.min(255, nb));
+        }
+        ctx.putImageData(imgData, 0, 0);
+        tex.refresh();
+    };
+    ['floor_grass', 'floor_apt', 'floor_roof', 'floor_sewer', 'floor_hospital'].forEach(k => {
+        gradeTexture(k, `dusk_${k}`, 0.46, [0.84, 0.82, 0.88], [8, 6, 14]);
+    });
+    gradeTexture('wall', 'dusk_wall', 0.38, [0.78, 0.83, 0.94], [10, 12, 18]);
+
+    // Soft oval ground shadow
+    canvas('ground_shadow', 96, 48, (ctx) => {
+        ctx.save();
+        ctx.translate(48, 24);
+        ctx.scale(1, 0.5);
+        const g = ctx.createRadialGradient(0, 0, 3, 0, 0, 46);
+        g.addColorStop(0, 'rgba(4,6,11,0.78)');
+        g.addColorStop(0.55, 'rgba(4,6,11,0.45)');
+        g.addColorStop(1, 'rgba(4,6,11,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, 46, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+    });
+
+    // Blood decals (3 variants)
+    for (let v = 0; v < 3; v++) {
+        canvas(`decal_blood_${v}`, 76, 76, (ctx) => {
+            const rnd = _duskRng(101 + v * 37);
+            ctx.save();
+            ctx.translate(38, 38);
+            for (let i = 0; i < 7; i++) {
+                const a = rnd() * Math.PI * 2;
+                const d = rnd() * 20;
+                const r = 5 + rnd() * (i === 0 ? 14 : 8);
+                ctx.fillStyle = i === 0 ? 'rgba(84,14,20,0.82)' : 'rgba(66,10,16,0.7)';
+                ctx.beginPath();
+                ctx.arc(Math.cos(a) * d, Math.sin(a) * d, r, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            ctx.fillStyle = 'rgba(38,5,9,0.75)';
+            ctx.beginPath();
+            ctx.arc(0, 0, 11, 0, Math.PI * 2);
+            ctx.fill();
+            // droplets
+            for (let i = 0; i < 10; i++) {
+                const a = rnd() * Math.PI * 2;
+                const d = 22 + rnd() * 13;
+                ctx.fillStyle = 'rgba(92,16,22,0.72)';
+                ctx.beginPath();
+                ctx.arc(Math.cos(a) * d, Math.sin(a) * d, 1.2 + rnd() * 2.2, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            ctx.restore();
+        });
+    }
+
+    // Brass shell casing
+    canvas('decal_shell', 12, 12, (ctx) => {
+        ctx.save();
+        ctx.translate(6, 6);
+        ctx.rotate(0.5);
+        ctx.fillStyle = '#8f6a2f';
+        _paintRoundRect(ctx, -4, -2, 8, 4, 1.5);
+        ctx.fill();
+        ctx.fillStyle = '#d6ad57';
+        _paintRoundRect(ctx, -3, -1.4, 5.5, 1.6, 0.8);
+        ctx.fill();
+        ctx.restore();
+    });
+
+    // Scorch mark
+    canvas('decal_scorch', 96, 96, (ctx) => {
+        ctx.save();
+        ctx.translate(48, 48);
+        const g = ctx.createRadialGradient(0, 0, 2, 0, 0, 44);
+        g.addColorStop(0, 'rgba(8,7,6,0.72)');
+        g.addColorStop(0.45, 'rgba(22,19,17,0.44)');
+        g.addColorStop(0.8, 'rgba(30,26,22,0.16)');
+        g.addColorStop(1, 'rgba(30,26,22,0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, 44, 0, Math.PI * 2);
+        ctx.fill();
+        const rnd = _duskRng(9);
+        for (let i = 0; i < 12; i++) {
+            const a = rnd() * Math.PI * 2;
+            const d = 8 + rnd() * 26;
+            ctx.fillStyle = 'rgba(10,9,8,0.35)';
+            ctx.beginPath();
+            ctx.arc(Math.cos(a) * d, Math.sin(a) * d, 1 + rnd() * 3, 0, Math.PI * 2);
+            ctx.fill();
+        }
+        ctx.restore();
+    });
+
+    // Sidewalk concrete tile (64x64, seamless)
+    canvas('prop_sidewalk', 64, 64, (ctx) => {
+        ctx.fillStyle = '#6b716f';
+        ctx.fillRect(0, 0, 64, 64);
+        const rnd = _duskRng(42);
+        for (let i = 0; i < 70; i++) {
+            ctx.fillStyle = rnd() > 0.5 ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.07)';
+            ctx.fillRect(rnd() * 64, rnd() * 64, 1 + rnd() * 2, 1 + rnd() * 2);
+        }
+        ctx.strokeStyle = 'rgba(20,24,26,0.55)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(0, 0.75); ctx.lineTo(64, 0.75);
+        ctx.moveTo(0.75, 0); ctx.lineTo(0.75, 64);
+        ctx.moveTo(0, 32.5); ctx.lineTo(64, 32.5);
+        ctx.moveTo(32.5, 0); ctx.lineTo(32.5, 64);
+        ctx.stroke();
+        ctx.strokeStyle = 'rgba(180,190,185,0.18)';
+        ctx.beginPath();
+        ctx.moveTo(0, 2); ctx.lineTo(64, 2);
+        ctx.moveTo(2, 0); ctx.lineTo(2, 64);
+        ctx.stroke();
+    });
+
+    // Trimmed hedge
+    canvas('prop_hedge', 76, 46, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.45)';
+        ctx.beginPath(); ctx.ellipse(39, 36, 33, 9, 0, 0, Math.PI * 2); ctx.fill();
+        const blobs = [[18, 26, 16], [34, 20, 18], [52, 24, 17], [64, 29, 10], [10, 30, 9]];
+        ctx.strokeStyle = '#14231b'; ctx.lineWidth = 2;
+        ctx.fillStyle = '#2c4636';
+        for (const [x, y, r] of blobs) { ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); }
+        ctx.fillStyle = '#3c5a44';
+        for (const [x, y, r] of blobs) { ctx.beginPath(); ctx.arc(x - 1.5, y - 2, r * 0.68, 0, Math.PI * 2); ctx.fill(); }
+        ctx.fillStyle = '#58765a';
+        for (let i = 0; i < 16; i++) {
+            const a = _duskRng(300 + i)();
+            ctx.beginPath();
+            ctx.arc(10 + a * 56, 12 + ((i * 37) % 20), 1.4 + (i % 3), 0, Math.PI * 2);
+            ctx.fill();
+        }
+    });
+
+    // Parked cars (3 variants, facing +X)
+    const carColors = [
+        { body: '#763c36', hi: '#9a544b', dark: '#43211e' },
+        { body: '#3a5864', hi: '#547c88', dark: '#22343b' },
+        { body: '#8a7b57', hi: '#ad9c76', dark: '#524732' }
+    ];
+    carColors.forEach((c, v) => {
+        canvas(`prop_car_${v}`, 92, 48, (ctx) => {
+            ctx.fillStyle = 'rgba(4,6,10,0.45)';
+            _paintRoundRect(ctx, 8, 12, 82, 34, 12); ctx.fill();
+            ctx.strokeStyle = '#12141a'; ctx.lineWidth = 2.5;
+            ctx.fillStyle = c.body;
+            _paintRoundRect(ctx, 6, 8, 80, 32, 11); ctx.fill(); ctx.stroke();
+            ctx.fillStyle = c.dark;
+            _paintRoundRect(ctx, 10, 30, 72, 7, 3.5); ctx.fill();
+            // cabin / roof
+            ctx.fillStyle = c.hi;
+            _paintRoundRect(ctx, 28, 11, 34, 26, 8); ctx.fill(); ctx.stroke();
+            // windshield + rear glass
+            ctx.fillStyle = '#1c2733';
+            _paintRoundRect(ctx, 58, 14, 13, 20, 4); ctx.fill();
+            _paintRoundRect(ctx, 20, 14, 9, 20, 3.5); ctx.fill();
+            ctx.fillStyle = 'rgba(190,215,230,0.22)';
+            _paintRoundRect(ctx, 59, 15, 5, 18, 2); ctx.fill();
+            // headlights / taillights
+            ctx.fillStyle = '#f2d59a';
+            ctx.beginPath(); ctx.arc(83, 14, 2.6, 0, Math.PI * 2); ctx.arc(83, 34, 2.6, 0, Math.PI * 2); ctx.fill();
+            ctx.fillStyle = '#a33a32';
+            ctx.beginPath(); ctx.arc(8, 14, 2.2, 0, Math.PI * 2); ctx.arc(8, 34, 2.2, 0, Math.PI * 2); ctx.fill();
+            // top highlight
+            ctx.strokeStyle = 'rgba(255,235,205,0.28)'; ctx.lineWidth = 2;
+            ctx.beginPath(); ctx.moveTo(18, 11); ctx.lineTo(70, 11); ctx.stroke();
+        });
+    });
+
+    // Caravan van
+    canvas('prop_van', 120, 56, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.45)';
+        _paintRoundRect(ctx, 10, 16, 106, 38, 10); ctx.fill();
+        ctx.strokeStyle = '#12141a'; ctx.lineWidth = 2.5;
+        ctx.fillStyle = '#b4a98c';
+        _paintRoundRect(ctx, 6, 10, 104, 36, 9); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#8a5a3c';
+        _paintRoundRect(ctx, 10, 34, 96, 8, 4); ctx.fill();
+        ctx.fillStyle = '#c9bfa4';
+        _paintRoundRect(ctx, 12, 13, 92, 12, 6); ctx.fill(); ctx.stroke();
+        // roof rack
+        ctx.strokeStyle = '#343a40'; ctx.lineWidth = 2;
+        for (let x = 26; x <= 86; x += 20) { ctx.beginPath(); ctx.moveTo(x, 14); ctx.lineTo(x, 25); ctx.stroke(); }
+        ctx.beginPath(); ctx.moveTo(22, 15); ctx.lineTo(92, 15); ctx.moveTo(22, 24); ctx.lineTo(92, 24); ctx.stroke();
+        // windshield
+        ctx.fillStyle = '#1c2733';
+        _paintRoundRect(ctx, 86, 15, 16, 24, 4); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = 'rgba(200,225,240,0.22)';
+        _paintRoundRect(ctx, 88, 17, 6, 20, 2); ctx.fill();
+        ctx.fillStyle = '#f2d59a';
+        ctx.beginPath(); ctx.arc(109, 18, 2.8, 0, Math.PI * 2); ctx.arc(109, 38, 2.8, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // Streetlamp (3/4 view with warm glow)
+    canvas('prop_streetlamp', 40, 52, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.5)';
+        ctx.beginPath(); ctx.ellipse(20, 42, 13, 6, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 2;
+        ctx.fillStyle = '#2a2f38';
+        ctx.beginPath(); ctx.arc(20, 40, 9, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#3b4250';
+        ctx.beginPath(); ctx.arc(20, 38, 5, 0, Math.PI * 2); ctx.fill();
+        // post
+        ctx.fillStyle = '#232831';
+        _paintRoundRect(ctx, 17, 18, 6, 22, 2); ctx.fill(); ctx.stroke();
+        // lamp head
+        const glow = ctx.createRadialGradient(20, 12, 1, 20, 12, 16);
+        glow.addColorStop(0, 'rgba(255,224,160,0.95)');
+        glow.addColorStop(0.5, 'rgba(255,196,110,0.45)');
+        glow.addColorStop(1, 'rgba(255,196,110,0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath(); ctx.arc(20, 12, 16, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#ffd58f';
+        ctx.beginPath(); ctx.arc(20, 12, 5.5, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#141821'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(20, 12, 5.5, 0, Math.PI * 2); ctx.stroke();
+    });
+
+    // Store facades
+    const storeVariants = [
+        { sign: 'DINER', wall: '#4f3a36', trim: '#7d5144', awningA: '#7c3b3b', awningB: '#c7b28a' },
+        { sign: 'MARKET', wall: '#3c4346', trim: '#5c6a6c', awningA: '#3f5a4c', awningB: '#c2b48f' },
+        { sign: 'VIDEO', wall: '#443c4d', trim: '#665a72', awningA: '#4d4266', awningB: '#c8b9a0' }
+    ];
+    storeVariants.forEach((sv, v) => {
+        canvas(`prop_store_${v}`, 184, 108, (ctx) => {
+            ctx.strokeStyle = '#101218'; ctx.lineWidth = 3;
+            // shadow
+            ctx.fillStyle = 'rgba(4,6,10,0.4)';
+            _paintRoundRect(ctx, 10, 24, 168, 84, 4); ctx.fill();
+            // facade
+            ctx.fillStyle = sv.wall;
+            _paintRoundRect(ctx, 6, 8, 172, 86, 4); ctx.fill(); ctx.stroke();
+            // brick courses
+            ctx.strokeStyle = 'rgba(20,16,16,0.28)'; ctx.lineWidth = 1;
+            for (let y = 52; y < 92; y += 8) { ctx.beginPath(); ctx.moveTo(8, y); ctx.lineTo(176, y); ctx.stroke(); }
+            // sign board
+            ctx.fillStyle = sv.trim;
+            _paintRoundRect(ctx, 22, 12, 140, 20, 3); ctx.fill(); ctx.stroke();
+            ctx.fillStyle = '#f4d89a';
+            ctx.font = '700 15px "Arial Narrow", Arial, sans-serif';
+            ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillText(sv.sign, 92, 23);
+            // awning stripes
+            for (let i = 0; i < 12; i++) {
+                ctx.fillStyle = i % 2 ? sv.awningB : sv.awningA;
+                ctx.fillRect(14 + i * 13, 36, 13, 12);
+            }
+            ctx.strokeStyle = '#101218'; ctx.lineWidth = 2;
+            ctx.strokeRect(14, 36, 156, 12);
+            // windows with warm interior glow
+            for (const wx of [22, 62]) {
+                const wg = ctx.createLinearGradient(0, 54, 0, 84);
+                wg.addColorStop(0, '#f3c374'); wg.addColorStop(1, '#b97a3c');
+                ctx.fillStyle = wg;
+                ctx.fillRect(wx, 54, 32, 30);
+                ctx.strokeStyle = '#12141a'; ctx.lineWidth = 2.5;
+                ctx.strokeRect(wx, 54, 32, 30);
+                ctx.beginPath(); ctx.moveTo(wx + 16, 54); ctx.lineTo(wx + 16, 84); ctx.stroke();
+                ctx.fillStyle = 'rgba(255,240,210,0.25)';
+                ctx.beginPath(); ctx.moveTo(wx + 3, 57); ctx.lineTo(wx + 14, 57); ctx.lineTo(wx + 5, 80); ctx.lineTo(wx + 3, 80); ctx.closePath(); ctx.fill();
+            }
+            // door
+            ctx.fillStyle = '#241d1a';
+            ctx.fillRect(132, 54, 32, 36); ctx.strokeRect(132, 54, 32, 36);
+            ctx.fillStyle = '#d9a85c';
+            ctx.fillRect(138, 60, 20, 18);
+            ctx.fillStyle = '#f3d28c';
+            ctx.beginPath(); ctx.arc(158, 74, 1.8, 0, Math.PI * 2); ctx.fill();
+            // base trim + warm spill
+            ctx.fillStyle = '#242a30';
+            ctx.fillRect(8, 90, 168, 5);
+            ctx.fillStyle = 'rgba(255,196,110,0.22)';
+            ctx.fillRect(18, 95, 148, 6);
+        });
+    });
+
+    // Church facade (replaces the gray placeholder)
+    canvas('prop_church', 244, 156, (ctx) => {
+        ctx.strokeStyle = '#0f1118'; ctx.lineWidth = 3;
+        // ground shadow
+        ctx.fillStyle = 'rgba(4,6,10,0.45)';
+        _paintRoundRect(ctx, 14, 38, 224, 112, 6); ctx.fill();
+        // main hall
+        ctx.fillStyle = '#343b4b';
+        _paintRoundRect(ctx, 8, 66, 228, 82, 4); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#464f62';
+        ctx.beginPath(); ctx.moveTo(8, 68); ctx.lineTo(122, 40); ctx.lineTo(236, 68); ctx.closePath(); ctx.fill(); ctx.stroke();
+        // steeple
+        ctx.fillStyle = '#3d4557';
+        _paintRoundRect(ctx, 104, 10, 36, 62, 3); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#4f5970';
+        ctx.beginPath(); ctx.moveTo(96, 20); ctx.lineTo(122, 0); ctx.lineTo(148, 20); ctx.closePath(); ctx.fill(); ctx.stroke();
+        // cross
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 4;
+        ctx.beginPath(); ctx.moveTo(122, 2); ctx.lineTo(122, -14); ctx.moveTo(114, -6); ctx.lineTo(130, -6); ctx.stroke();
+        ctx.strokeStyle = '#d8b470'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(122, 2); ctx.lineTo(122, -14); ctx.moveTo(114, -6); ctx.lineTo(130, -6); ctx.stroke();
+        // steeple window
+        ctx.fillStyle = '#e8ae5e';
+        _paintRoundRect(ctx, 114, 26, 16, 24, 8); ctx.fill();
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(122, 26); ctx.lineTo(122, 50); ctx.moveTo(114, 38); ctx.lineTo(130, 38); ctx.stroke();
+        // arch windows (amber/violet stained glass)
+        const glass = ['#e2a447', '#b25a6a', '#5e7fb0'];
+        [34, 64, 166, 196].forEach((wx, i) => {
+            ctx.fillStyle = glass[i % 3];
+            _paintRoundRect(ctx, wx, 80, 16, 34, 8); ctx.fill();
+            ctx.strokeStyle = '#101218'; ctx.lineWidth = 2;
+            ctx.beginPath(); ctx.moveTo(wx + 8, 80); ctx.lineTo(wx + 8, 114); ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(wx, 96); ctx.lineTo(wx + 16, 96); ctx.stroke();
+        });
+        // big door
+        ctx.fillStyle = '#2a1f1a';
+        ctx.fillRect(104, 88, 36, 44); ctx.strokeStyle = '#101218'; ctx.lineWidth = 2.5; ctx.strokeRect(104, 88, 36, 44);
+        ctx.fillStyle = '#6b4a35';
+        ctx.fillRect(107, 91, 14, 41); ctx.fillRect(123, 91, 14, 41);
+        ctx.fillStyle = 'rgba(255,196,110,0.22)';
+        ctx.fillRect(102, 130, 40, 12);
+        // steps
+        ctx.fillStyle = '#565e6d';
+        ctx.fillRect(94, 140, 56, 6); ctx.strokeRect(94, 140, 56, 6);
+        ctx.fillRect(88, 146, 68, 6); ctx.strokeRect(88, 146, 68, 6);
+        // warm facade wash
+        ctx.fillStyle = 'rgba(255,190,105,0.08)';
+        ctx.fillRect(10, 70, 224, 76);
+    });
+
+    // Tombstone
+    canvas('prop_tombstone', 34, 42, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.45)';
+        ctx.beginPath(); ctx.ellipse(18, 34, 15, 5, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#11141b'; ctx.lineWidth = 2;
+        ctx.fillStyle = '#6d7378';
+        ctx.beginPath(); ctx.moveTo(6, 36); ctx.lineTo(6, 16); ctx.arc(17, 16, 11, Math.PI, 0); ctx.lineTo(28, 36); ctx.closePath(); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#868c90';
+        ctx.beginPath(); ctx.moveTo(8, 34); ctx.lineTo(8, 17); ctx.arc(17, 17, 9, Math.PI, 0); ctx.lineTo(26, 34); ctx.closePath(); ctx.fill();
+        ctx.strokeStyle = '#3a4046'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(17, 12); ctx.lineTo(17, 26); ctx.moveTo(12, 17); ctx.lineTo(22, 17); ctx.stroke();
+    });
+
+    // Rooftop vent / AC
+    canvas('prop_vent', 60, 48, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.45)';
+        _paintRoundRect(ctx, 8, 14, 50, 32, 4); ctx.fill();
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 2.5;
+        ctx.fillStyle = '#47505a';
+        _paintRoundRect(ctx, 5, 7, 50, 32, 4); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#5d6874';
+        _paintRoundRect(ctx, 9, 10, 42, 8, 2); ctx.fill();
+        ctx.strokeStyle = 'rgba(16,18,24,0.75)'; ctx.lineWidth = 2;
+        for (let x = 12; x <= 46; x += 7) { ctx.beginPath(); ctx.moveTo(x, 24); ctx.lineTo(x, 35); ctx.stroke(); }
+    });
+
+    // Skylight
+    canvas('prop_skylight', 80, 54, (ctx) => {
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 3;
+        ctx.fillStyle = '#3a404a';
+        _paintRoundRect(ctx, 4, 4, 72, 44, 3); ctx.fill(); ctx.stroke();
+        const g = ctx.createLinearGradient(0, 8, 0, 44);
+        g.addColorStop(0, '#394a63');
+        g.addColorStop(0.55, '#6b5c6e');
+        g.addColorStop(1, '#c28a54');
+        ctx.fillStyle = g;
+        ctx.fillRect(9, 9, 62, 34);
+        ctx.strokeStyle = '#20252e'; ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(40, 9); ctx.lineTo(40, 43);
+        ctx.moveTo(9, 26); ctx.lineTo(71, 26);
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(255,214,150,0.18)';
+        ctx.beginPath(); ctx.moveTo(11, 11); ctx.lineTo(34, 11); ctx.lineTo(16, 40); ctx.lineTo(11, 40); ctx.closePath(); ctx.fill();
+    });
+
+    // Rusty barrel
+    canvas('prop_barrel', 32, 32, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.45)';
+        ctx.beginPath(); ctx.ellipse(16, 25, 13, 5, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 2;
+        ctx.fillStyle = '#6e4531';
+        ctx.beginPath(); ctx.arc(16, 15, 12, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#8a5a3c';
+        ctx.beginPath(); ctx.arc(16, 14, 9, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#3b2a21'; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.arc(16, 14, 5.5, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = 'rgba(255,220,170,0.22)';
+        ctx.beginPath(); ctx.arc(12, 10, 3.5, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // Dumpster
+    canvas('prop_dumpster', 70, 50, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.45)';
+        _paintRoundRect(ctx, 8, 18, 58, 30, 4); ctx.fill();
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 2.5;
+        ctx.fillStyle = '#2f4a3e';
+        _paintRoundRect(ctx, 4, 8, 62, 34, 4); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#3d5f4f';
+        _paintRoundRect(ctx, 8, 11, 54, 12, 2); ctx.fill();
+        ctx.strokeStyle = '#1c2c24'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(20, 8); ctx.lineTo(20, 24); ctx.moveTo(50, 8); ctx.lineTo(50, 24); ctx.stroke();
+        ctx.fillStyle = '#1b1f26';
+        ctx.beginPath(); ctx.arc(14, 43, 3.5, 0, Math.PI * 2); ctx.arc(56, 43, 3.5, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // Mailbox
+    canvas('prop_mailbox', 28, 36, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.4)';
+        ctx.beginPath(); ctx.ellipse(14, 30, 9, 4, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 2;
+        ctx.fillStyle = '#5a6b7a';
+        _paintRoundRect(ctx, 4, 10, 20, 14, 5); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#73879a';
+        _paintRoundRect(ctx, 7, 12, 14, 5, 2); ctx.fill();
+        ctx.fillStyle = '#3b4652';
+        ctx.fillRect(12, 23, 4, 10);
+        ctx.fillStyle = '#a34438';
+        ctx.fillRect(22, 8, 3, 10);
+    });
+
+    // Hydrant
+    canvas('prop_hydrant', 26, 32, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.4)';
+        ctx.beginPath(); ctx.ellipse(13, 26, 9, 4, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 2;
+        ctx.fillStyle = '#8c3b34';
+        _paintRoundRect(ctx, 8, 10, 10, 16, 3); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#a84d44';
+        ctx.beginPath(); ctx.arc(13, 9, 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillRect(3, 15, 20, 4); ctx.strokeRect(3, 15, 20, 4);
+    });
+
+    // Planter with dusk foliage
+    canvas('prop_planter', 62, 42, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.4)';
+        _paintRoundRect(ctx, 8, 20, 48, 18, 4); ctx.fill();
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 2;
+        ctx.fillStyle = '#4f3b2f';
+        _paintRoundRect(ctx, 5, 12, 52, 24, 3); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#6a4f3c';
+        ctx.fillRect(8, 14, 46, 6);
+        ctx.fillStyle = '#2c4636';
+        for (const [x, y, r] of [[16, 15, 10], [30, 12, 12], [45, 15, 10]]) {
+            ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+        }
+        ctx.fillStyle = '#456349';
+        for (const [x, y, r] of [[16, 14, 6], [30, 11, 8], [45, 14, 6]]) {
+            ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+        }
+        ctx.fillStyle = '#c7826a';
+        for (const [x, y] of [[20, 10], [34, 8], [42, 12], [27, 15]]) {
+            ctx.beginPath(); ctx.arc(x, y, 2, 0, Math.PI * 2); ctx.fill();
+        }
+    });
+
+    // Apartment bench
+    canvas('prop_apt_bench', 64, 34, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.4)';
+        _paintRoundRect(ctx, 8, 16, 50, 14, 4); ctx.fill();
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 2.5;
+        ctx.fillStyle = '#6b4a36';
+        _paintRoundRect(ctx, 4, 8, 56, 20, 4); ctx.fill(); ctx.stroke();
+        ctx.strokeStyle = '#3d2a1f'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(8, 15); ctx.lineTo(56, 15); ctx.moveTo(8, 21); ctx.lineTo(56, 21); ctx.stroke();
+        ctx.fillStyle = '#2b3038';
+        ctx.fillRect(8, 26, 5, 6); ctx.fillRect(51, 26, 5, 6);
+    });
+
+    // Store shelf
+    canvas('prop_shelf', 88, 46, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.4)';
+        _paintRoundRect(ctx, 8, 20, 74, 24, 3); ctx.fill();
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 2.5;
+        ctx.fillStyle = '#4a3a2e';
+        _paintRoundRect(ctx, 5, 6, 78, 34, 3); ctx.fill(); ctx.stroke();
+        const cols = ['#8a5a4a', '#5d7060', '#8c7b56', '#5a6478', '#7a4e5c'];
+        for (let row = 0; row < 2; row++) {
+            for (let i = 0; i < 8; i++) {
+                ctx.fillStyle = cols[(i + row * 2) % cols.length];
+                ctx.fillRect(9 + i * 9, 10 + row * 14, 7, 10);
+            }
+        }
+        ctx.fillStyle = '#6a5241';
+        ctx.fillRect(8, 25, 72, 3);
+    });
+
+    // Counter / shop desk
+    canvas('prop_counter', 76, 40, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.4)';
+        _paintRoundRect(ctx, 8, 14, 66, 24, 4); ctx.fill();
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 2.5;
+        ctx.fillStyle = '#5c4433';
+        _paintRoundRect(ctx, 4, 6, 68, 28, 4); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#7a5b44';
+        _paintRoundRect(ctx, 7, 9, 62, 10, 2); ctx.fill();
+        ctx.fillStyle = '#c9b184';
+        ctx.fillRect(12, 12, 16, 5); ctx.fillRect(40, 12, 12, 5);
+        ctx.fillStyle = '#d9a85c';
+        ctx.beginPath(); ctx.arc(60, 14, 3, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // Indoor floor lamp
+    canvas('prop_lamp_indoor', 36, 56, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.45)';
+        ctx.beginPath(); ctx.ellipse(18, 46, 12, 5, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 2.5;
+        ctx.fillStyle = '#2b3038';
+        ctx.beginPath(); ctx.arc(18, 44, 8, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#23272f';
+        ctx.fillRect(16, 22, 4, 22);
+        const glow = ctx.createRadialGradient(18, 16, 2, 18, 16, 20);
+        glow.addColorStop(0, 'rgba(255,224,165,0.95)');
+        glow.addColorStop(0.5, 'rgba(255,196,110,0.4)');
+        glow.addColorStop(1, 'rgba(255,196,110,0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath(); ctx.arc(18, 16, 20, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#e7bd7d';
+        ctx.beginPath(); ctx.moveTo(10, 22); ctx.lineTo(13, 6); ctx.lineTo(23, 6); ctx.lineTo(26, 22); ctx.closePath(); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#fff0cf';
+        ctx.beginPath(); ctx.arc(18, 14, 4, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // Hospital bed
+    canvas('prop_bed', 80, 50, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.42)';
+        _paintRoundRect(ctx, 8, 16, 66, 30, 5); ctx.fill();
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 2.5;
+        ctx.fillStyle = '#4a535c';
+        _paintRoundRect(ctx, 4, 8, 72, 32, 5); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#b8bdb9';
+        _paintRoundRect(ctx, 7, 11, 66, 26, 4); ctx.fill();
+        ctx.fillStyle = '#8d9aa3';
+        _paintRoundRect(ctx, 40, 12, 32, 24, 4); ctx.fill();
+        ctx.fillStyle = '#d0d2cb';
+        _paintRoundRect(ctx, 9, 12, 18, 14, 4); ctx.fill();
+        ctx.strokeStyle = '#59636b'; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(46, 13); ctx.lineTo(46, 35); ctx.stroke();
+    });
+
+    // Mall fountain
+    canvas('prop_fountain', 104, 80, (ctx) => {
+        ctx.fillStyle = 'rgba(4,6,10,0.45)';
+        ctx.beginPath(); ctx.ellipse(52, 48, 46, 28, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#101218'; ctx.lineWidth = 3;
+        ctx.fillStyle = '#5d656c';
+        ctx.beginPath(); ctx.ellipse(52, 40, 46, 30, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#7b858c';
+        ctx.beginPath(); ctx.ellipse(52, 37, 41, 25, 0, 0, Math.PI * 2); ctx.fill();
+        const g = ctx.createRadialGradient(52, 38, 4, 52, 38, 38);
+        g.addColorStop(0, '#4f7f8a'); g.addColorStop(1, '#2c4a5a');
+        ctx.fillStyle = g;
+        ctx.beginPath(); ctx.ellipse(52, 38, 34, 20, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = 'rgba(200,235,235,0.28)';
+        ctx.beginPath(); ctx.ellipse(42, 32, 14, 6, -0.3, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#8b959b';
+        ctx.beginPath(); ctx.arc(52, 38, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#d9e5e2';
+        ctx.beginPath(); ctx.arc(52, 34, 3, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // Doorway (wood frame + panels + warm glass; tinted per door role by the scene)
+    canvas('door', 44, 64, (ctx) => {
+        ctx.strokeStyle = '#0d1016'; ctx.lineWidth = 3;
+        ctx.fillStyle = '#2a2f38';
+        _paintRoundRect(ctx, 3, 3, 38, 58, 4); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#5a3f2c';
+        _paintRoundRect(ctx, 8, 8, 28, 48, 3); ctx.fill(); ctx.stroke();
+        ctx.strokeStyle = '#2d1f16'; ctx.lineWidth = 2;
+        ctx.strokeRect(12, 13, 20, 17);
+        ctx.strokeRect(12, 34, 20, 17);
+        ctx.fillStyle = '#e2b26a';
+        _paintRoundRect(ctx, 14, 15, 16, 8, 2); ctx.fill();
+        ctx.fillStyle = '#f0cf92';
+        ctx.beginPath(); ctx.arc(32, 34, 2.2, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = 'rgba(255,196,110,0.16)';
+        ctx.fillRect(20, 56, 24, 6);
+    });
+
+    // Sewer grate
+    canvas('prop_grate', 56, 40, (ctx) => {
+        ctx.strokeStyle = '#0c0f14'; ctx.lineWidth = 3;
+        ctx.fillStyle = '#2b3238';
+        _paintRoundRect(ctx, 4, 4, 48, 32, 4); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = '#0a0d12';
+        ctx.fillRect(8, 8, 40, 24);
+        ctx.strokeStyle = '#3f484f'; ctx.lineWidth = 3;
+        for (let x = 14; x <= 42; x += 7) {
+            ctx.beginPath(); ctx.moveTo(x, 8); ctx.lineTo(x, 32); ctx.stroke();
+        }
+    });
+}
 
 /** URL smoke tests: ?smoke=magPickup boots straight into a raid ready to validate mag stow. */
 function getSmokeTestFromUrl() {
@@ -895,10 +1600,13 @@ class HitIndicatorPool {
 // =============================================================================
 // MAIN MENU SCENE
 // =============================================================================
+const MENU_LEVEL_NAMES = ['', 'Street', 'Apartment', 'Rooftop', 'Sewers', 'Hospital', 'Mall', 'Cemetery'];
+
 class MainMenuScene extends Phaser.Scene {
     constructor() { super('MainMenuScene'); }
     
     create() {
+        installFixedStageCamera(this);
         // One-click smoke: /?smoke=magPickup → empty room, pistol loaded, spare mag on floor
         if (getSmokeTestFromUrl() === 'magPickup') {
             const persistent = loadPersistent();
@@ -908,138 +1616,185 @@ class MainMenuScene extends Phaser.Scene {
             return;
         }
 
+        // Direct URL boot: /?level=suburbs → straight into the Cul-de-Sac walkthrough at Start X.
+        let levelParam = null;
+        try {
+            levelParam = new URLSearchParams(window.location.search).get('level');
+        } catch (e) { /* ignore */ }
+        if (levelParam === 'suburbs') {
+            this.scene.start('SuburbsScene');
+            return;
+        }
+
         this.input.on('pointerdown', () => sfx.resume());
 
-        // Clean dark background
-        this.add.rectangle(400, 300, 800, 600, 0x0a0a0a);
-        this.add.grid(400, 300, 800, 600, 64, 64, 0x151515).setAlpha(0.3);
-        
-        // Title
-        this.add.text(400, 150, "ZOMBIE", { fontSize: '72px', fill: '#00ff00', fontStyle: 'bold' }).setOrigin(0.5);
-        this.add.text(400, 220, "EXTRACTION", { fontSize: '48px', fill: '#008800' }).setOrigin(0.5);
+        // HTML/CSS menu overlay owns the screen; keep a flat backdrop under it.
+        this.add.rectangle(400, 300, 800, 600, 0x0b0d10);
 
-        // Main buttons - centered
-        this.createButton(400, 320, "NEW GAME", 0x880000, () => {
-            if (confirm("Start a new game? This resets everything: classes, skills, challenges, upgrades, mods, and run progress.")) {
-                localStorage.removeItem(CONFIG.SAVE_KEY);
-                const persistent = resetPersistent();
-                if (checkChallengeReset(persistent)) savePersistent(persistent);
-                const stats = getStartingStats(persistent);
-                sfx.levelStart();
-                this.scene.start('HideoutScene', { stats: stats });
+        this.menu = createMainMenu({
+            getContinueInfo: () => this.getContinueInfo(),
+            onContinue: () => this.continueRun(),
+            onNewGame: () => this.startNewRun(),
+            onSuburbs: () => this.startSuburbsWalkthrough(),
+            onExport: () => this.exportSave(),
+            onImport: () => this.importSave(),
+            getSettings: () => loadSettings(),
+            onSettingsChange: (settings) => {
+                saveSettings(settings);
+                sfx.setMasterVolume(settings.masterVolume);
+                sfx.setSfxVolume(settings.sfxVolume);
+                this.settings = settings;
+            },
+            onCheat: (code) => {
+                if (code === 'god mode') {
+                    this.activateGodMode();
+                    return true;
+                }
+                return false;
+            },
+            onSound: (kind) => {
+                sfx.resume();
+                if (kind === 'click') sfx.click();
+                else if (kind === 'open') sfx.menuOpen();
+                else if (kind === 'close') sfx.menuClose();
+                else if (kind === 'error') sfx.error();
+                else if (kind === 'success') sfx.success();
             }
         });
 
-        this.createButton(400, 390, "CONTINUE", 0x004488, () => {
-            let saved = localStorage.getItem(CONFIG.SAVE_KEY);
-            if (!saved) {
-                const oldSaved = localStorage.getItem('zombie_save_v16');
-                if (oldSaved) {
-                    saved = oldSaved;
-                    localStorage.setItem(CONFIG.SAVE_KEY, saved);
-                }
-            }
-            if (saved) {
-                try {
-                    let stats = JSON.parse(saved);
-                    if (stats.hp === undefined || stats.hideout === undefined) {
-                        throw new Error("Invalid save data");
-                    }
-                    // Migration for old saves
-                    if (!stats.magazines) {
-                        stats.magazines = {
-                            pistol: CONFIG.WEAPONS.PISTOL.MAG_SIZE,
-                            shotgun: CONFIG.WEAPONS.SHOTGUN.MAG_SIZE,
-                            smg: CONFIG.WEAPONS.SMG.MAG_SIZE,
-                            crossbow: CONFIG.WEAPONS.CROSSBOW.MAG_SIZE,
-                            rifle: CONFIG.WEAPONS.RIFLE.MAG_SIZE
-                        };
-                    }
-                    if (stats.magazines.crossbow === undefined) stats.magazines.crossbow = CONFIG.WEAPONS.CROSSBOW.MAG_SIZE;
-                    if (stats.magazines.rifle === undefined) stats.magazines.rifle = CONFIG.WEAPONS.RIFLE.MAG_SIZE;
-                    if (stats.hasCrossbow === undefined) stats.hasCrossbow = false;
-                    if (stats.hasRifle === undefined) stats.hasRifle = false;
-                    if (!stats.currentWeapon) stats.currentWeapon = 'pistol';
-                    if (stats.nextLevel === undefined) stats.nextLevel = 1;
-                    if (stats.highestLevelUnlocked === undefined) stats.highestLevelUnlocked = stats.nextLevel || 1;
-                    if (!stats.consumables || !Array.isArray(stats.consumables)) stats.consumables = [null, null, null];
-                    while (stats.consumables.length < 3) stats.consumables.push(null);
-                    if (!stats.equippedMods) stats.equippedMods = {};
-                    ensureEquippedModsShape(stats);
-                    ensureWeaponSlotModsShape(stats);
-                    if (!stats.backpack) stats.backpack = getDefaultBackpack();
-                    ensureGridItems(stats.backpack);
-                    ensurePockets(stats);
-                    ensureRigStats(stats);
-                    ensureBackpackStats(stats);
-                    ensureSecureContainerStats(stats);
-                    ensureMedBagStats(stats);
-                    if (stats.ammo > 0) { tryAddItem(stats.backpack, 'ammo', stats.ammo); stats.ammo = 0; }
-                    const nonGrid = (CONFIG.LOOT && CONFIG.LOOT.NON_GRID_ITEM_IDS) || [];
-                    stats.backpack.items = stats.backpack.items.filter(p => !nonGrid.includes(p.itemId));
-                    // One-time: add headset to existing save
-                    const persistent = loadPersistent();
-                    if (!persistent.givenHeadsetGift) {
-                        tryAddItem(stats.backpack, 'headset', 1);
-                        persistent.givenHeadsetGift = true;
-                        savePersistent(persistent);
-                        localStorage.setItem(CONFIG.SAVE_KEY, JSON.stringify(stats));
-                    }
-                    // One-time: add medkit to existing save
-                    if (!persistent.givenMedkitGift) {
-                        tryAddItem(stats.backpack, 'medkit', 1, { durability: 120, maxDurability: 120 });
-                        persistent.givenMedkitGift = true;
-                        savePersistent(persistent);
-                        localStorage.setItem(CONFIG.SAVE_KEY, JSON.stringify(stats));
-                    }
-                    sfx.menuOpen();
-                    this.scene.start('HideoutScene', { stats });
-                } catch (e) {
-                    sfx.error();
-                    alert("Save data corrupted. Please start a new game.");
-                    localStorage.removeItem(CONFIG.SAVE_KEY);
-                }
-            } else {
-                sfx.error();
-                alert("No save found! Start a New Run first.");
+        this.events.once('shutdown', () => {
+            if (this.menu) {
+                this.menu.destroy();
+                this.menu = null;
             }
         });
+    }
 
-        // Bottom icon bar
-        const iconY = 550;
-        const iconSize = 40;
-        
-        // Settings cog (left)
-        const settingsBtn = this.add.rectangle(50, iconY, iconSize, iconSize, 0x333333).setInteractive();
-        this.add.text(50, iconY, "⚙️", { fontSize: '24px' }).setOrigin(0.5);
-        settingsBtn.on('pointerdown', () => { sfx.menuOpen(); this.showSettingsMenu(); });
-        settingsBtn.on('pointerover', () => settingsBtn.setFillStyle(0x444444));
-        settingsBtn.on('pointerout', () => settingsBtn.setFillStyle(0x333333));
-        
-        // Export icon
-        const exportBtn = this.add.rectangle(720, iconY, iconSize, iconSize, 0x333333).setInteractive();
-        this.add.text(720, iconY, "📤", { fontSize: '20px' }).setOrigin(0.5);
-        exportBtn.on('pointerdown', () => this.exportSave());
-        exportBtn.on('pointerover', () => exportBtn.setFillStyle(0x444444));
-        exportBtn.on('pointerout', () => exportBtn.setFillStyle(0x333333));
-        
-        // Import icon
-        const importBtn = this.add.rectangle(770, iconY, iconSize, iconSize, 0x333333).setInteractive();
-        this.add.text(770, iconY, "📥", { fontSize: '20px' }).setOrigin(0.5);
-        importBtn.on('pointerdown', () => this.importSave());
-        importBtn.on('pointerover', () => importBtn.setFillStyle(0x444444));
-        importBtn.on('pointerout', () => importBtn.setFillStyle(0x333333));
-        
-        // Tooltips
-        this.add.text(50, iconY + 28, "Settings", { fontSize: '10px', fill: '#666' }).setOrigin(0.5);
-        this.add.text(720, iconY + 28, "Export", { fontSize: '10px', fill: '#666' }).setOrigin(0.5);
-        this.add.text(770, iconY + 28, "Import", { fontSize: '10px', fill: '#666' }).setOrigin(0.5);
+    toast(message, kind = 'info') {
+        if (this.menu) this.menu.toast(message, kind);
+    }
+
+    getContinueInfo() {
+        let saved = localStorage.getItem(CONFIG.SAVE_KEY);
+        if (!saved) {
+            const oldSaved = localStorage.getItem('zombie_save_v16');
+            if (oldSaved) saved = oldSaved;
+        }
+        if (!saved) return { hasSave: false };
+        try {
+            const stats = JSON.parse(saved);
+            if (stats.hp === undefined || stats.hideout === undefined) return { hasSave: false };
+            const lvl = stats.nextLevel || 1;
+            return {
+                hasSave: true,
+                level: lvl,
+                levelName: MENU_LEVEL_NAMES[lvl] || '',
+                hp: Math.round(stats.hp),
+                maxHp: Math.round(stats.maxHp || 0),
+                weaponLabel: String(stats.currentWeapon || 'pistol').toUpperCase()
+            };
+        } catch (e) {
+            return { hasSave: false };
+        }
+    }
+
+    startSuburbsWalkthrough() {
+        sfx.resume();
+        this.scene.start('SuburbsScene');
+    }
+
+    startNewRun() {
+        sfx.resume();
+        localStorage.removeItem(CONFIG.SAVE_KEY);
+        const persistent = resetPersistent();
+        if (checkChallengeReset(persistent)) savePersistent(persistent);
+        const stats = getStartingStats(persistent);
+        sfx.levelStart();
+        this.scene.start('HideoutScene', { stats });
+    }
+
+    continueRun() {
+        sfx.resume();
+        let saved = localStorage.getItem(CONFIG.SAVE_KEY);
+        if (!saved) {
+            const oldSaved = localStorage.getItem('zombie_save_v16');
+            if (oldSaved) {
+                saved = oldSaved;
+                localStorage.setItem(CONFIG.SAVE_KEY, saved);
+            }
+        }
+        if (!saved) {
+            sfx.error();
+            this.toast('No save found. Start a New Run first.', 'error');
+            if (this.menu) this.menu.refreshContinue();
+            return;
+        }
+        try {
+            let stats = JSON.parse(saved);
+            if (stats.hp === undefined || stats.hideout === undefined) {
+                throw new Error("Invalid save data");
+            }
+            // Migration for old saves
+            if (!stats.magazines) {
+                stats.magazines = {
+                    pistol: CONFIG.WEAPONS.PISTOL.MAG_SIZE,
+                    shotgun: CONFIG.WEAPONS.SHOTGUN.MAG_SIZE,
+                    smg: CONFIG.WEAPONS.SMG.MAG_SIZE,
+                    crossbow: CONFIG.WEAPONS.CROSSBOW.MAG_SIZE,
+                    rifle: CONFIG.WEAPONS.RIFLE.MAG_SIZE
+                };
+            }
+            if (stats.magazines.crossbow === undefined) stats.magazines.crossbow = CONFIG.WEAPONS.CROSSBOW.MAG_SIZE;
+            if (stats.magazines.rifle === undefined) stats.magazines.rifle = CONFIG.WEAPONS.RIFLE.MAG_SIZE;
+            if (stats.hasCrossbow === undefined) stats.hasCrossbow = false;
+            if (stats.hasRifle === undefined) stats.hasRifle = false;
+            if (!stats.currentWeapon) stats.currentWeapon = 'pistol';
+            if (stats.nextLevel === undefined) stats.nextLevel = 1;
+            if (stats.highestLevelUnlocked === undefined) stats.highestLevelUnlocked = stats.nextLevel || 1;
+            if (!stats.consumables || !Array.isArray(stats.consumables)) stats.consumables = [null, null, null];
+            while (stats.consumables.length < 3) stats.consumables.push(null);
+            if (!stats.equippedMods) stats.equippedMods = {};
+            ensureEquippedModsShape(stats);
+            ensureWeaponSlotModsShape(stats);
+            if (!stats.backpack) stats.backpack = getDefaultBackpack();
+            ensureGridItems(stats.backpack);
+            ensurePockets(stats);
+            ensureRigStats(stats);
+            ensureBackpackStats(stats);
+            ensureSecureContainerStats(stats);
+            ensureMedBagStats(stats);
+            if (stats.ammo > 0) { tryAddItem(stats.backpack, 'ammo', stats.ammo); stats.ammo = 0; }
+            const nonGrid = (CONFIG.LOOT && CONFIG.LOOT.NON_GRID_ITEM_IDS) || [];
+            stats.backpack.items = stats.backpack.items.filter(p => !nonGrid.includes(p.itemId));
+            // One-time: add headset to existing save
+            const persistent = loadPersistent();
+            if (!persistent.givenHeadsetGift) {
+                tryAddItem(stats.backpack, 'headset', 1);
+                persistent.givenHeadsetGift = true;
+                savePersistent(persistent);
+                localStorage.setItem(CONFIG.SAVE_KEY, JSON.stringify(stats));
+            }
+            // One-time: add medkit to existing save
+            if (!persistent.givenMedkitGift) {
+                tryAddItem(stats.backpack, 'medkit', 1, { durability: 120, maxDurability: 120 });
+                persistent.givenMedkitGift = true;
+                savePersistent(persistent);
+                localStorage.setItem(CONFIG.SAVE_KEY, JSON.stringify(stats));
+            }
+            sfx.menuOpen();
+            this.scene.start('HideoutScene', { stats });
+        } catch (e) {
+            sfx.error();
+            this.toast('Save data corrupted. Please start a new run.', 'error');
+            localStorage.removeItem(CONFIG.SAVE_KEY);
+            if (this.menu) this.menu.refreshContinue();
+        }
     }
     
     exportSave() {
         const runSaved = localStorage.getItem(CONFIG.SAVE_KEY);
         const persistentSaved = localStorage.getItem(PERSISTENT_KEY);
-        if (!runSaved && !persistentSaved) { sfx.error(); alert("No save data to export."); return; }
+        if (!runSaved && !persistentSaved) { sfx.error(); this.toast('No save data to export.', 'error'); return; }
         const payload = {
             version: 2,
             run: runSaved ? JSON.parse(runSaved) : null,
@@ -1055,6 +1810,7 @@ class MainMenuScene extends Phaser.Scene {
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
         sfx.success();
+        this.toast('Save exported.', 'success');
     }
     
     importSave() {
@@ -1072,18 +1828,19 @@ class MainMenuScene extends Phaser.Scene {
                         if (json.run != null) localStorage.setItem(CONFIG.SAVE_KEY, JSON.stringify(json.run));
                         if (json.persistent != null) localStorage.setItem(PERSISTENT_KEY, JSON.stringify(json.persistent));
                         sfx.success();
-                        alert("Save imported successfully! Run and progress (skills, upgrades, classes, challenges, mods) restored.");
+                        this.toast('Save imported — run and progress restored.', 'success');
                     } else if (json.hp !== undefined && json.hideout !== undefined) {
                         localStorage.setItem(CONFIG.SAVE_KEY, JSON.stringify(json));
                         sfx.success();
-                        alert("Save imported (run only). Progress like skills/upgrades were not in this file.");
+                        this.toast('Save imported (run only) — progress was not in this file.', 'success');
                     } else {
                         sfx.error();
-                        alert("Invalid save file format.");
+                        this.toast('Invalid save file format.', 'error');
                     }
+                    if (this.menu) this.menu.refreshContinue();
                 } catch (err) {
                     sfx.error();
-                    alert("Error reading file.");
+                    this.toast('Error reading file.', 'error');
                 }
             };
             reader.readAsText(file);
@@ -1092,6 +1849,8 @@ class MainMenuScene extends Phaser.Scene {
     }
     
     showSettingsMenu() {
+        // HTML/CSS settings sheet (legacy Phaser fallback below only if overlay can't mount).
+        if (this.menu) { this.menu.openSettings(); return; }
         const settings = loadSettings();
         const elements = [];
         
@@ -1263,7 +2022,7 @@ class MainMenuScene extends Phaser.Scene {
             }
         };
         localStorage.setItem(CONFIG.SAVE_KEY, JSON.stringify(godStats));
-        alert("GOD MODE ACTIVATED");
+        sfx.success();
         this.scene.start('HideoutScene', { stats: godStats });
     }
 }
@@ -1320,11 +2079,11 @@ const ENEMY_INIT = {
     },
     exploder(enemy, cfg) {
         enemy.setTint(0xffaa66);
-        enemy.setScale(1.2);
+        enemy.setScale(ENEMY_DISPLAY_SCALE.exploder || 1.45);
         enemy.scene.tweens.add({
             targets: enemy,
-            scaleX: 1.3,
-            scaleY: 1.3,
+            scaleX: 1.56,
+            scaleY: 1.56,
             duration: 500,
             yoyo: true,
             repeat: -1,
@@ -1369,6 +2128,7 @@ class Enemy extends Phaser.Physics.Arcade.Sprite {
         
         scene.add.existing(this);
         scene.physics.add.existing(this);
+        this.setDepth(10);
         // Kenney top-down frames are ~33–52×43; keep a compact hitbox
         this.setSize(26, 26).setOffset(Math.max(0, (this.width - 26) / 2), Math.max(0, (this.height - 26) / 2));
         
@@ -1468,6 +2228,22 @@ class Enemy extends Phaser.Physics.Arcade.Sprite {
             this.walkerFacingAngle = this.patrolDirection;
             this.lastMeleeHitTime = 0;
         }
+
+        // Suburban Dusk: bold readable display scale + soft oval ground shadow
+        if (type !== 'exploder') {
+            this.setScale(ENEMY_DISPLAY_SCALE[type] || 1.4);
+        }
+        const shadowSizes = {
+            walker: [40, 18], leaper: [40, 18], bandit: [44, 20], spitter: [42, 19],
+            exploder: [40, 18], boss: [74, 32], necromancer: [50, 22]
+        };
+        const [sw, sh] = shadowSizes[type] || [40, 18];
+        this.groundShadow = scene.add.image(x, y + 4, 'ground_shadow')
+            .setDepth(GROUND_SHADOW_DEPTH).setAlpha(0.6).setDisplaySize(sw, sh);
+        this.on('destroy', () => {
+            if (this.groundShadow && this.groundShadow.scene) this.groundShadow.destroy();
+            this.groundShadow = null;
+        });
     }
     
     takeDamage(amount, killSource = 'gun', fromX = null, fromY = null) {
@@ -1609,6 +2385,13 @@ class Enemy extends Phaser.Physics.Arcade.Sprite {
         this.scene.tweens.killTweensOf(this);
         this.setTint(0x555555);
         this.setAlpha(0.9);
+        // Persistent floor blood splatter under the body (stays for the room)
+        if (this.scene && typeof this.scene.addDecal === 'function') {
+            this.scene.addDecal('blood', this.x, this.y, {
+                scale: this.enemyType === 'boss' ? 1.7 : (this.enemyType === 'necromancer' ? 1.3 : 1),
+                alpha: 0.85
+            });
+        }
         // Inactive so countActive()/clear checks ignore corpses; still drawn
         this.setActive(false);
         this.setVisible(true);
@@ -1659,6 +2442,9 @@ class Enemy extends Phaser.Physics.Arcade.Sprite {
     }
     
     update(time, delta) {
+        if (this.groundShadow && !this.isCorpse) {
+            this.groundShadow.setPosition(this.x, this.y + 4);
+        }
         if (!this.active || this.isCorpse || !this.body) return;
         if (this.healthBar) {
             this.healthBar.setPosition(this.x, this.y);
@@ -2346,6 +3132,7 @@ class HideoutScene extends Phaser.Scene {
     constructor() { super('HideoutScene'); }
     
     create(data) {
+        installFixedStageCamera(this);
         // Clean up any lingering references from previous scene
         this.mapNodes = null;
         this.mapElements = null;
@@ -2471,34 +3258,66 @@ class HideoutScene extends Phaser.Scene {
             savePersistent(this.persistent);
         }
 
-        // Initialize tab content array for cleanup
+        // ── Suburban Dusk: the HTML/CSS Radio Desk owns the whole hideout screen ──
+        // Legacy Phaser chrome (header/tabs/footer), Trader modal, Facilities
+        // cards and Mission Map are no longer drawn; their methods remain below
+        // as dead reference until the old panels are deleted outright.
         this.tabContent = [];
-        this.currentTab = (data && data.tab) || 'character';  // default = loadout (inventory + stash)
-        this.hideoutInvBodyView = 'gear';  // for CHARACTER tab body section
-        
-        // Render persistent UI elements
-        this.renderBackground();
-        this.renderHeader();
-        this.renderTabs();
-        this.renderFooter();
-        
-        // Show default or requested tab. CHARACTER = draw inventory panel in-place with opaque backdrop + stash section.
-        if (this.currentTab === 'character') {
-            this._invStats = this.stats;
-            this._invContent = [];
-            this._invBodyView = 'gear';
-            createHideoutInvCtx(this);
-            this.invGhostRect = null;
-            this.invListeners = null;
-            this.invDragging = null;
-            const backdrop = this.add.rectangle(400, 300, 800, 600, 0x0d0d0d, 1).setDepth(290);
-            this._invContent.push(backdrop);
-            this.renderInventoryPanel();
-        } else {
-            this.showTab(this.currentTab);
+        this.currentTab = (data && data.tab) || 'facilities';
+        this.add.rectangle(400, 300, 800, 600, 0x0b0d10);
+
+        this.radioDesk = createHideoutRadio({
+            initialTab: mapLegacyTab(this.currentTab),
+            getState: () => ({ stats: this.stats, persistent: this.persistent }),
+            onSave: () => {
+                savePersistent(this.persistent);
+                localStorage.setItem(CONFIG.SAVE_KEY, JSON.stringify(this.stats));
+            },
+            onDeploy: (level) => {
+                this.cameras.main.fade(500, 0, 0, 0);
+                this.time.delayedCall(500, () => {
+                    this.scene.start('GameScene', { level, stats: this.stats });
+                });
+            },
+            onMainMenu: () => {
+                sfx.menuClose();
+                this.scene.start('MainMenuScene');
+            },
+            onSuburbsWalkthrough: () => {
+                this.scene.start('SuburbsScene');
+            },
+            onSound: (kind) => {
+                sfx.resume();
+                switch (kind) {
+                    case 'purchase': sfx.purchase(); break;
+                    case 'sell': sfx.sell(); break;
+                    case 'loot': sfx.loot(); break;
+                    case 'success': sfx.success(); break;
+                    case 'open': sfx.menuOpen(); break;
+                    case 'close': sfx.menuClose(); break;
+                    case 'error': sfx.error(); break;
+                    default: sfx.click(); break;
+                }
+            },
+            getSettings: () => loadSettings(),
+            onSettingsChange: (settings) => {
+                saveSettings(settings);
+                sfx.setMasterVolume(settings.masterVolume);
+                sfx.setSfxVolume(settings.sfxVolume);
+            }
+        });
+
+        if (this.radioDesk) {
+            if (data && data.tab === 'shop') this.radioDesk.openTrader('buy');
+            if (data && data.openMissionMap) this.radioDesk.setTab('map');
+            if (data && data.openSettings) this.time.delayedCall(50, () => { if (this.radioDesk) this.radioDesk.openSettings(); });
         }
-        if (data && data.openMissionMap) this.time.delayedCall(50, () => { if (this.showMissionMap) this.showMissionMap(); });
-        if (data && data.openSettings) this.time.delayedCall(50, () => { if (this.showSettingsMenu) this.showSettingsMenu(); });
+        this.events.once('shutdown', () => {
+            if (this.radioDesk) {
+                this.radioDesk.destroy();
+                this.radioDesk = null;
+            }
+        });
     }
     
     renderBackground() {
@@ -2621,14 +3440,9 @@ class HideoutScene extends Phaser.Scene {
         if (this._rerenderCharacterTab) this.time.delayedCall(0, () => { if (this._rerenderCharacterTab) this._rerenderCharacterTab(); });
     }
 
-    /** Shared InvUI panel + CHARACTER stash layer (no GameScene.prototype piggyback). */
+    /** Legacy hook: GEAR | PACK | STASH are now owned by the shared HTML/CSS inventory overlay. */
     renderInventoryPanel() {
-        const ctx = this._invCtx || createHideoutInvCtx(this);
-        renderSharedInventoryPanel(this, ctx);
-        if (ctx.isHideout() && this.currentTab === 'character') {
-            this.renderCharacterTabStash();
-            this.updateResourceText();
-        }
+        if (this.radioDesk && typeof this.radioDesk.refresh === 'function') this.radioDesk.refresh();
     }
     
     showTab(tabId) {
@@ -7092,29 +7906,8 @@ class HideoutScene extends Phaser.Scene {
     }
 
     update(time, delta) {
-        const tb = this.stats.hideout.tinkerBench;
-        if (this.tinkerBenchTimerText && tb && tb.crafting) {
-            const remaining = tb.crafting.finishTime - Date.now();
-            if (remaining > 0) {
-                const seconds = Math.floor(remaining / 1000);
-                this.tinkerBenchTimerText.setText(`CRAFTING: ${Math.floor(seconds/60)}:${(seconds%60).toString().padStart(2,'0')}`);
-                if (this.tinkerBenchBtnText) this.tinkerBenchBtnText.setText("WAIT...");
-            } else {
-                this.tinkerBenchTimerText.setText("COMPLETE!");
-                if (this.tinkerBenchBtnText) this.tinkerBenchBtnText.setText("CLAIM NVG");
-                if (this.tinkerBenchClaimBtn) this.tinkerBenchClaimBtn.setInteractive();
-            }
-        }
-        const gb = this.stats.hideout.gunBench;
-        if (this.gunBenchTimerText && gb && gb.crafting) {
-            const remaining = gb.crafting.finishTime - Date.now();
-            if (remaining > 0) {
-                const seconds = Math.floor(remaining / 1000);
-                this.gunBenchTimerText.setText(`CRAFTING: ${Math.floor(seconds/60)}:${(seconds%60).toString().padStart(2,'0')}`);
-            } else {
-                this.gunBenchTimerText.setText("COMPLETE!");
-            }
-        }
+        // The Radio Desk owns all hideout timers (gun bench press, tinker NVG).
+        if (this.radioDesk) this.radioDesk.tick();
     }
 
     createArmoryCard(x, y) {
@@ -7282,7 +8075,7 @@ class GameScene extends Phaser.Scene {
         graphics.fillStyle(0xffff00, 1); graphics.fillRect(0,0,8,8); graphics.generateTexture('bullet', 8,8);
         graphics.fillStyle(0x00ff00, 1); graphics.fillCircle(6,6,6); graphics.generateTexture('acid', 12,12);
         graphics.fillStyle(0x556B2F, 1); graphics.fillCircle(8,8,8); graphics.generateTexture('grenade', 16,16);
-        graphics.fillStyle(0xFFD700, 1); graphics.fillRect(0,0,40,60); graphics.generateTexture('door', 40,60);
+        // 'door' texture is painted by ensureSuburbanDuskWorldTextures() in create()
         graphics.fillStyle(0xffffff, 1); graphics.fillRect(0,0,40,40); graphics.generateTexture('slash', 40,40);
         graphics.clear(); graphics.fillStyle(0xff0000, 1); graphics.fillRect(0,0,20,20); graphics.generateTexture('pickup_hp', 20,20);
         graphics.clear(); graphics.fillStyle(0x0088ff, 1); graphics.fillRect(0,0,20,20); graphics.generateTexture('pickup_stamina', 20,20);
@@ -7305,6 +8098,15 @@ class GameScene extends Phaser.Scene {
     }
     
     create(data = {}) {
+        // Responsive viewport: world camera covers the screen; legacy HUD runs
+        // on a fitted HUD camera. Inventory-only mode is a fixed-stage UI scene.
+        const isInventoryOnly = !!(data && data.inventoryOnly);
+        installGameStage(this, { inventoryOnly: isInventoryOnly });
+        if (!isInventoryOnly && this.physics && this.physics.world) {
+            // Keep the arcade world locked to the 800x600 room design space even
+            // though the Phaser canvas itself is now viewport-sized.
+            this.physics.world.setBounds(0, 0, 800, 600);
+        }
         // Inventory-only mode: loadout screen from Hideout (same inventory as in-raid; can add stash panel)
         if (data.inventoryOnly && data.stats) {
             this.playerStats = data.stats;
@@ -7315,7 +8117,6 @@ class GameScene extends Phaser.Scene {
             this.playerStats.backpack.gridW = 6;
             this.playerStats.backpack.gridH = 9;
             this.createInventoryUI();
-            this.renderInventoryPanel();
             const FOOTER_DEPTH = 500;
             const footerY = 565;
             const goToHideout = (tab) => {
@@ -7334,6 +8135,18 @@ class GameScene extends Phaser.Scene {
                 }
                 this.scene.start('HideoutScene', { stats: this.playerStats, tab: tab || 'facilities' });
             };
+            this.invOverlay = createInventoryOverlay({
+                mode: 'hideout',
+                getState: () => ({ stats: this.playerStats, persistent: this.hideoutPersistent || this.persistent || {} }),
+                onSave: () => {
+                    if (this.playerStats) localStorage.setItem(CONFIG.SAVE_KEY, JSON.stringify(this.playerStats));
+                },
+                onClose: () => goToHideout('gear'),
+                onSound: (kind) => {
+                    sfx.resume();
+                    if (kind === 'error') sfx.error(); else sfx.click();
+                },
+            });
             this.add.rectangle(400, 520, 760, 2, 0x444444).setDepth(FOOTER_DEPTH);
             const menuBtn = this.add.rectangle(80, footerY, 130, 40, 0x444444).setInteractive().setDepth(FOOTER_DEPTH);
             this.add.text(80, footerY, 'MAIN MENU', { fontSize: '13px', fill: '#fff' }).setOrigin(0.5).setDepth(FOOTER_DEPTH + 1);
@@ -7796,20 +8609,36 @@ class GameScene extends Phaser.Scene {
         this.gameSettings = loadSettings();
 
         // UI elements needed by spawnLevelEntities (must be created before)
-        this.uiGraphics = this.add.graphics().setDepth(100);
-        this.uiText = this.add.text(10, 65, '', { font: '16px Arial', fill: '#fff' }).setDepth(100);
-        // Phase 7 — extraction pressure (top center); big raid countdown below it
-        this.extractHudText = this.add.text(400, 6, '', {
-            font: '15px Arial', fill: '#cccccc', fontStyle: 'bold'
-        }).setOrigin(0.5, 0).setDepth(100).setScrollFactor(0);
-        this.raidTimerText = this.add.text(400, 28, '8:00', {
-            font: '36px Arial', fill: '#00ff00', fontStyle: 'bold'
-        }).setOrigin(0.5, 0).setDepth(100).setScrollFactor(0);
-        this.bossBar = this.add.graphics().setDepth(150).setVisible(false);
-        
-        // Laser sight graphics (for weapon mod)
+        withUiLayer(this, () => {
+            this.uiGraphics = this.add.graphics().setDepth(100);
+            this.uiText = this.add.text(10, 65, '', { font: '16px Arial', fill: '#fff' }).setDepth(100).setVisible(false);
+            // Phase 7 — extraction pressure (top center); big raid countdown below it
+            this.extractHudText = this.add.text(400, 6, '', {
+                font: '15px Arial', fill: '#cccccc', fontStyle: 'bold'
+            }).setOrigin(0.5, 0).setDepth(100).setScrollFactor(0).setVisible(false);
+            this.raidTimerText = this.add.text(400, 28, '8:00', {
+                font: '36px Arial', fill: '#00ff00', fontStyle: 'bold'
+            }).setOrigin(0.5, 0).setDepth(100).setScrollFactor(0).setVisible(false);
+            this.bossBar = this.add.graphics().setDepth(150).setVisible(false);
+        });
+
+        // Suburban Dusk HTML/CSS raid HUD (replaces legacy canvas HUD chrome)
+        this.raidHud = createRaidHud({
+            onConsumable: (slot) => this.useConsumable(slot)
+        });
+        if (this.raidHud) this.raidHud.setVisible(false);
+
+        // Contextual Interact Popup Pill (replaces stationary USE touch button)
+        this.interactPrompt = createInteractPrompt({
+            onTrigger: () => { if (this.inputController) this.inputController.queueAction('interact'); },
+        });
+        this._reloadBtnVisible = null;
+
+        // Laser sight graphics (for weapon mod) — world space
         this.laserGraphics = this.add.graphics().setDepth(50);
-        this.bossText = this.add.text(400, 25, "BOSS", { fontSize: '20px', fill: '#fff' }).setOrigin(0.5).setDepth(200).setVisible(false);
+        withUiLayer(this, () => {
+            this.bossText = this.add.text(400, 25, "BOSS", { fontSize: '20px', fill: '#fff' }).setOrigin(0.5).setDepth(200).setVisible(false);
+        });
 
         // Initialize room system variables
         this.roomGrid = null;
@@ -7817,6 +8646,10 @@ class GameScene extends Phaser.Scene {
         this.roomDoors = [];
         this.roomFloor = null;
         this.roomOverlay = null;
+        this.roomWallDecor = [];
+        this.roomProps = [];
+        this.roomDecals = [];
+        this.playerShadow = null;
         this.riskDoor = null;
         this.riskDoorIcon = null;
         this.inRiskRoom = false;
@@ -7825,6 +8658,10 @@ class GameScene extends Phaser.Scene {
         this.mapSpawned = false; // Reset map tracking for new level
         this.hasMap = false;     // Map pickup is per-level only
         
+        // Suburban Dusk textures must exist before setupRoom builds ambient pools
+        this._ensureVisionTextures();
+        ensureSuburbanDuskWorldTextures(this);
+
         // Generate procedural room grid
         this.roomGrid = this.generateRoomGrid(this.currentLevel);
         
@@ -7841,8 +8678,12 @@ class GameScene extends Phaser.Scene {
         }
         
         this.player = this.physics.add.sprite(400, 550, 'player').setCollideWorldBounds(true).setDepth(10);
-        // Kenney characters face +X; tighten body vs tall backpack art
+        // Kenney characters face +X; tighten body vs tall backpack art.
+        // Bold display scale so the player reads clearly on phone landscape + desktop.
+        this.player.setScale(PLAYER_DISPLAY_SCALE);
         this.player.setSize(28, 28).setOffset(12, 8);
+        this.playerShadow = this.add.image(400, 558, 'ground_shadow')
+            .setDepth(GROUND_SHADOW_DEPTH).setAlpha(0.62).setDisplaySize(58, 26);
         // Apply equipped skin tint
         if (this.equippedSkinTint) {
             this.player.setTint(this.equippedSkinTint);
@@ -8080,76 +8921,71 @@ class GameScene extends Phaser.Scene {
             this.onPlayerSearchNoise(this.player.x, this.player.y);
         });
 
-        // Input
-        this.cursors = this.input.keyboard.createCursorKeys();
-        this.wasd = this.input.keyboard.addKeys('W,A,S,D,SHIFT');
-        this.keys = this.input.keyboard.addKeys({
-            interact: Phaser.Input.Keyboard.KeyCodes.F,
-            space: Phaser.Input.Keyboard.KeyCodes.SPACE,
-            esc: Phaser.Input.Keyboard.KeyCodes.ESC,
-            melee: Phaser.Input.Keyboard.KeyCodes.E,
-            switch: Phaser.Input.Keyboard.KeyCodes.Q,
-            inv: Phaser.Input.Keyboard.KeyCodes.I,
-            tab: Phaser.Input.Keyboard.KeyCodes.TAB,
-            nvg: Phaser.Input.Keyboard.KeyCodes.N,
-            reload: Phaser.Input.Keyboard.KeyCodes.R,
-            grenade: Phaser.Input.Keyboard.KeyCodes.G,
-            consumable1: Phaser.Input.Keyboard.KeyCodes.ONE,
-            consumable2: Phaser.Input.Keyboard.KeyCodes.TWO,
-            consumable3: Phaser.Input.Keyboard.KeyCodes.THREE,
-            laser: Phaser.Input.Keyboard.KeyCodes.L,
-            flashlight: Phaser.Input.Keyboard.KeyCodes.T,
-            crouch: Phaser.Input.Keyboard.KeyCodes.C,
-            visionDebug: Phaser.Input.Keyboard.KeyCodes.V,
-            damageLog: Phaser.Input.Keyboard.KeyCodes.BACKTICK
-        });
-        
+        // Input: keyboard + mouse + touch twin-stick all funnel through InputController
+        this.inputController = new InputController(this, { getPlayer: () => this.player });
+        this.inputState = this.inputController.getState();
+        if (this._applyGameViewport) this._applyGameViewport(); // start camera follow now that player exists
+
         this.damageLog = [];
         this.damageLogVisible = true;
-        this.damageLogBg = this.add.rectangle(515, 455, 235, 145, 0x000000, 0.5).setOrigin(0, 0).setDepth(149).setScrollFactor(0).setVisible(true);
-        this.damageLogText = this.add.text(522, 592, '', { fontSize: '11px', fill: '#dddddd', align: 'left' }).setOrigin(0, 1).setDepth(150).setScrollFactor(0).setVisible(true);
+        withUiLayer(this, () => {
+            this.damageLogBg = this.add.rectangle(515, 455, 235, 145, 0x000000, 0.5).setOrigin(0, 0).setDepth(149).setScrollFactor(0).setVisible(false);
+            this.damageLogText = this.add.text(522, 592, '', { fontSize: '11px', fill: '#dddddd', align: 'left' }).setOrigin(0, 1).setDepth(150).setScrollFactor(0).setVisible(false);
+        });
         
-        // Sensory overlay (vision cones, sound radii) - V toggles for testing
-        this.showSensoryOverlay = true;
+        // Sensory debug overlay (vision cones, sound radii) - off by default, V toggles for testing
+        this.showSensoryOverlay = false;
         
         // Laser sight toggle (default on)
         this.laserEnabled = true;
         this.flashlightOn = true;
-        this.input.on('pointerdown', (p) => {
-            this.fireBullet(p);
-            if (this.playerStats.currentWeapon === 'smg' || this.playerStats.currentWeapon === 'rifle') this.holdingFire = true;
-        });
-        this.input.on('pointerup', () => { this.holdingFire = false; });
-        
-        // Mouse wheel for weapon switching
-        this.input.on('wheel', (pointer, gameObjects, deltaX, deltaY) => {
-            if (this.isPaused || this.isInventoryOpen) return;
-            if (deltaY > 0) this.switchWeapon(1);  // Scroll down = next weapon
-            else if (deltaY < 0) this.switchWeapon(-1); // Scroll up = previous weapon
-        });
 
         // Level text (UI elements like uiGraphics, bossBar already created above)
-        this.levelText = this.add.text(400, 300, `LEVEL ${this.currentLevel}`, { fontSize: '64px', fill: '#fff' }).setOrigin(0.5).setDepth(200);
+        withUiLayer(this, () => {
+            this.levelText = this.add.text(400, 300, `LEVEL ${this.currentLevel}`, { fontSize: '64px', fill: '#fff' }).setOrigin(0.5).setDepth(200);
+        });
         this.tweens.add({ targets: this.levelText, alpha: 0, duration: 2000, delay: 1000 });
         
         // Play level start sound
         sfx.levelStart();
 
         this.createInventoryUI();
-        this.pauseText = this.add.text(400, 300, 'PAUSED', { fontSize: '48px', fill: '#fff' }).setOrigin(0.5).setDepth(200).setVisible(false);
+        withUiLayer(this, () => {
+            this.pauseText = this.add.text(400, 300, 'PAUSED', { fontSize: '48px', fill: '#fff' }).setOrigin(0.5).setDepth(200).setVisible(false);
+        });
 
-        // Lighting & NVG
+        // Suburban Dusk two-layer sight system + proximity sound flags
+        this._duskPulseTween = null;
+        this._ensureVisionTextures();
         this.lightShape = this.make.graphics({ x: 0, y: 0, add: false });
-        const mask = this.lightShape.createGeometryMask();
-        mask.setInvertAlpha(true);
-        this.darkness = this.add.rectangle(400, 300, 800, 600, 0x000000, 0.96).setDepth(90);
-        this.darkness.setMask(mask);
-        this.headsetRingGraphics = this.add.graphics().setDepth(91).setVisible(false);  // ring at 0.85 when headset equipped
-        this.headsetSoundOutlines = this.add.graphics().setDepth(92).setVisible(false);  // blue outlines for enemies in sound radius
+        this.duskMask = this.lightShape.createGeometryMask();
+        this.duskMask.setInvertAlpha(true);
+        this.duskBaseAlpha = getDuskAlpha(this.roomGrid ? this.roomGrid.theme : 'STREET');
+        this.darkness = this.add.rectangle(400, 300, 800, 600, DUSK_VISION.OVERLAY_COLOR, this.duskBaseAlpha).setDepth(90);
+        this.darkness.setMask(this.duskMask);
+        // Layer 2 entity mask: enemies + ground loot render only inside the sightline polygon
+        this.entityVisionShape = this.make.graphics({ x: 0, y: 0, add: false });
+        this.entityVisionMask = this.entityVisionShape.createGeometryMask();
+        // Soft feathered cone wash + warm player glow (additive, above overlay)
+        this.visionFeatherGraphics = this.add.graphics().setDepth(92).setBlendMode(Phaser.BlendModes.ADD);
+        this.playerGlow = this.add.image(400, 300, 'vision_pool').setDepth(92)
+            .setBlendMode(Phaser.BlendModes.ADD).setTint(0xffd9a0).setAlpha(0.28).setScale(1.05);
+        this.acousticGraphics = this.add.graphics().setDepth(94);
+        this.acousticLabels = [];
+        for (let i = 0; i < 10; i++) {
+            const label = this.add.text(0, 0, '', {
+                fontFamily: 'monospace', fontSize: '11px', fontStyle: 'bold',
+                fill: '#ffd9a0', stroke: '#120d08', strokeThickness: 3
+            }).setOrigin(0.5, 1).setDepth(96).setVisible(false);
+            this.acousticLabels.push(label);
+        }
+        this.headsetRingGraphics = this.add.graphics().setDepth(91).setVisible(false);  // legacy headset ring (unused)
+        this.headsetSoundOutlines = this.add.graphics().setDepth(92).setVisible(false);  // legacy blue sound outlines (unused)
         this.nvgLayer = this.add.rectangle(400, 300, 800, 600, 0x00ff00, 0.2).setDepth(95).setVisible(false);
-        
-        this.walkerVisionGraphics = this.add.graphics().setDepth(85).setVisible(true); // Testing: walker + bandit vision cones
-        this.leaperVisionGraphics = this.add.graphics().setDepth(86).setVisible(true); // Testing: leaper sensory
+
+        // Debug overlays OFF by default in live play (V toggles for testing)
+        this.walkerVisionGraphics = this.add.graphics().setDepth(85).setVisible(false);
+        this.leaperVisionGraphics = this.add.graphics().setDepth(86).setVisible(false);
         
         // Low HP Vignette - red edges when health is low
         this.vignetteGraphics = this.add.graphics().setDepth(105);
@@ -8221,7 +9057,42 @@ class GameScene extends Phaser.Scene {
     
     shutdown() {
         if (window.setupMagPickupTest) delete window.setupMagPickupTest;
+        if (this.invOverlay) {
+            this.invOverlay.destroy();
+            this.invOverlay = null;
+        }
+        if (this.raidHud) {
+            this.raidHud.destroy();
+            this.raidHud = null;
+        }
+        if (this.interactPrompt) {
+            this.interactPrompt.destroy();
+            this.interactPrompt = null;
+        }
         // Clean up graphics objects to prevent errors during transition
+        this._duskPulseTween = null;
+        this.destroyAmbientLightPools();
+        if (this.entityVisionShape) {
+            this.entityVisionShape.destroy();
+            this.entityVisionShape = null;
+            this.entityVisionMask = null;
+        }
+        if (this.visionFeatherGraphics) {
+            this.visionFeatherGraphics.destroy();
+            this.visionFeatherGraphics = null;
+        }
+        if (this.playerGlow) {
+            this.playerGlow.destroy();
+            this.playerGlow = null;
+        }
+        if (this.acousticGraphics) {
+            this.acousticGraphics.destroy();
+            this.acousticGraphics = null;
+        }
+        if (this.acousticLabels) {
+            this.acousticLabels.forEach(l => { if (l && l.scene) l.destroy(); });
+            this.acousticLabels = null;
+        }
         if (this.lightShape) {
             this.lightShape.destroy();
             this.lightShape = null;
@@ -8434,18 +9305,13 @@ class GameScene extends Phaser.Scene {
         if (legBroken('leftLeg') || legBroken('rightLeg')) return; // Can't roll on a broken leg
 
         // Get movement direction or face direction
-        let vx = 0, vy = 0;
-        if (this.cursors.left.isDown || this.wasd.A.isDown) vx = -1;
-        else if (this.cursors.right.isDown || this.wasd.D.isDown) vx = 1;
-        if (this.cursors.up.isDown || this.wasd.W.isDown) vy = -1;
-        else if (this.cursors.down.isDown || this.wasd.S.isDown) vy = 1;
-        
-        // If not moving, dodge toward mouse
-        if (vx === 0 && vy === 0) {
-            const angle = Phaser.Math.Angle.Between(
-                this.player.x, this.player.y,
-                this.input.activePointer.x, this.input.activePointer.y
-            );
+        const fs = this.inputState || (this.inputController ? this.inputController.getState() : null);
+        let vx = fs ? fs.moveX : 0;
+        let vy = fs ? fs.moveY : 0;
+
+        // If not moving, dodge toward aim direction
+        if (Math.abs(vx) < 0.05 && Math.abs(vy) < 0.05) {
+            const angle = this.getAimAngle();
             vx = Math.cos(angle);
             vy = Math.sin(angle);
         } else {
@@ -8617,6 +9483,13 @@ class GameScene extends Phaser.Scene {
             return;
         }
         if (silent) return;
+        // Persistent brass casing on the floor where the shot was fired
+        if (typeof this.addDecal === 'function') {
+            this.addDecal('shell',
+                this.player.x - Math.cos(angle) * 8 + (Math.random() * 16 - 8),
+                this.player.y - Math.sin(angle) * 8 + (Math.random() * 16 - 8),
+                { scale: 0.85 + Math.random() * 0.45 });
+        }
         const tracerLen = weapon === 'rifle' ? 44 : (weapon === 'shotgun' ? 28 : 34);
         this.particles.spawnTracer(this.player.x, this.player.y, angle, tracerLen);
         this.particles.spawnShellCasing(this.player.x, this.player.y, angle);
@@ -8826,11 +9699,8 @@ class GameScene extends Phaser.Scene {
         grenade.setDepth(15);
         grenade.hasExploded = false;
 
-        // Throw toward mouse
-        const angle = Phaser.Math.Angle.Between(
-            this.player.x, this.player.y,
-            this.input.activePointer.x, this.input.activePointer.y
-        );
+        // Throw toward aim direction
+        const angle = this.getAimAngle();
         this.physics.velocityFromRotation(angle, CONFIG.GRENADE.THROW_SPEED, grenade.body.velocity);
         
         // Slow down over time (drag)
@@ -8921,6 +9791,9 @@ class GameScene extends Phaser.Scene {
     explodeGrenade(x, y) {
         sfx.explosion();
         if (this.gameSettings.screenShake) this.cameras.main.shake(200, 0.02);
+        if (typeof this.addDecal === 'function') {
+            this.addDecal('scorch', x, y, { scale: 1.15 });
+        }
 
         // Visual explosion
         const explosion = this.add.circle(x, y, 10, 0xff4500, 1).setDepth(100);
@@ -8993,6 +9866,9 @@ class GameScene extends Phaser.Scene {
         const cfg = CONFIG.ENEMIES.EXPLODER;
         sfx.exploderExplode();
         if (this.gameSettings.screenShake) this.cameras.main.shake(150, 0.015);
+        if (typeof this.addDecal === 'function') {
+            this.addDecal('scorch', x, y, { scale: 0.95 });
+        }
 
         // Visual explosion - orange
         const explosion = this.add.circle(x, y, 10, 0xff6600, 1).setDepth(100);
@@ -9064,13 +9940,17 @@ class GameScene extends Phaser.Scene {
         this.invContent = [];
         this.invListeners = null;
         this.invDragging = null;
+        if (this.invOverlay) {
+            this.invOverlay.destroy();
+            this.invOverlay = null;
+        }
         if (this.invBodyView !== 'gear') this.invBodyView = 'gear';
         createRaidInvCtx(this);
     }
 
     renderInventoryPanel() {
-        const ctx = this._invCtx || ensureInvCtx(this);
-        renderSharedInventoryPanel(this, ctx);
+        // Phaser canvas inventory UI is retired; refresh the HTML/CSS overlay if open.
+        if (this.invOverlay) this.invOverlay.refresh();
     }
 
     /** Show "Are you sure?" dialog for deleting a dragged item. onConfirm: () => void to perform delete; rerender: () => void after close. */
@@ -9264,8 +10144,9 @@ class GameScene extends Phaser.Scene {
                     });
         const inZone = (px, py, z) => px >= z.left && px <= z.right && py >= z.top && py <= z.bottom;
         const getWorld = (ptr) => {
-            if (ptr.worldX != null) return { x: ptr.worldX, y: ptr.worldY };
-            const p = this.cameras.main.getWorldPoint(ptr.x, ptr.y);
+            // Rig popup is HUD-camera UI (virtual 800x600 space), not world-camera space.
+            const cam = this._hudCam || this.cameras.main;
+            const p = cam.getWorldPoint(ptr.x, ptr.y);
             return { x: p.x, y: p.y };
         };
         const backpackBounds = { left: 318, right: 432, top: 210, bottom: 381 };
@@ -9419,6 +10300,58 @@ class GameScene extends Phaser.Scene {
         this.renderInventoryPanel();
     }
 
+    /** Open the touch-first HTML/CSS inventory overlay for the active raid. */
+    openInventoryOverlay() {
+        if (this.invOverlay) {
+            this.invOverlay.refresh();
+            return;
+        }
+        this.invOverlay = createInventoryOverlay({
+            mode: 'raid',
+            getState: () => ({ stats: this.playerStats, persistent: this.persistent || {} }),
+            onSave: () => {
+                if (this.playerStats) localStorage.setItem(CONFIG.SAVE_KEY, JSON.stringify(this.playerStats));
+                if (typeof this.recalcWeaponModEffectsFromSlots === 'function') this.recalcWeaponModEffectsFromSlots();
+            },
+            onDrop: (payload) => this.dropItemFromOverlay(payload),
+            onClose: () => this.toggleInventory(),
+            onSound: (kind) => {
+                sfx.resume();
+                switch (kind) {
+                    case 'error': sfx.error(); break;
+                    case 'open': sfx.menuOpen(); break;
+                    case 'close': sfx.menuClose(); break;
+                    default: sfx.click(); break;
+                }
+            },
+        });
+    }
+
+    closeInventoryOverlay() {
+        if (this.invOverlay) {
+            this.invOverlay.destroy();
+            this.invOverlay = null;
+        }
+        this.closeInventoryPanel();
+    }
+
+    /** Spawn a ground pickup for an item dropped from the HTML inventory overlay. */
+    dropItemFromOverlay(payload) {
+        if (!payload || !payload.itemId) return;
+        if (!this.textures.exists('pickup_item')) {
+            const g = this.make.graphics({ x: 0, y: 0, add: false });
+            g.fillStyle(0x4488ff, 1);
+            g.fillRect(0, 0, 20, 20);
+            g.generateTexture('pickup_item', 20, 20);
+        }
+        const px = this.player ? this.player.x : 400;
+        const py = this.player ? this.player.y : 300;
+        const spr = this.add.image(px, py - 20, 'pickup_item').setDepth(5);
+        if (this.pickups) this.pickups.add(spr);
+        spr.setData('type', payload);
+        sfx.loot();
+    }
+
     toggleInventory() {
         this.isInventoryOpen = !this.isInventoryOpen;
         if (this.isInventoryOpen) {
@@ -9427,12 +10360,14 @@ class GameScene extends Phaser.Scene {
             this.isPaused = true;
             this.cameras.main.setScroll(0, 0);
             createRaidInvCtx(this);
-            this.renderInventoryPanel();
+            this._setHudVisible(false);
+            this.openInventoryOverlay();
         } else {
-            this.closeInventoryPanel();
+            this.closeInventoryOverlay();
             sfx.menuClose();
             this.physics.resume();
             this.isPaused = false;
+            this._setHudVisible(true);
         }
     }
 
@@ -9442,11 +10377,18 @@ class GameScene extends Phaser.Scene {
             sfx.menuOpen();
             this.physics.pause();
             this.pauseText.setVisible(true);
+            this._setHudVisible(false);
         } else {
             sfx.menuClose();
             this.physics.resume();
             this.pauseText.setVisible(false);
+            this._setHudVisible(true);
         }
+    }
+
+    /** Show/hide the HTML/CSS raid HUD (hidden while pause/inventory/recap overlays own the screen). */
+    _setHudVisible(visible) {
+        if (this.raidHud) this.raidHud.setVisible(!!visible);
     }
 
     // =============================================================================
@@ -9561,11 +10503,473 @@ class GameScene extends Phaser.Scene {
         
         return grid;
     }
+
+    // =========================================================================
+    // SUBURBAN DUSK LIGHTING / SIGHT / ACOUSTIC FLAGS
+    // =========================================================================
+
+    _ensureVisionTextures() {
+        if (!this.textures.exists('vision_pool')) {
+            const tex = this.textures.createCanvas('vision_pool', 256, 256);
+            const ctx = tex.getContext();
+            const grad = ctx.createRadialGradient(128, 128, 0, 128, 128, 128);
+            grad.addColorStop(0, 'rgba(255,255,255,1)');
+            grad.addColorStop(0.32, 'rgba(255,255,255,0.62)');
+            grad.addColorStop(0.68, 'rgba(255,255,255,0.22)');
+            grad.addColorStop(1, 'rgba(255,255,255,0)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, 256, 256);
+            tex.refresh();
+        }
+        if (!this.textures.exists('vision_lamp')) {
+            const g = this.make.graphics({ x: 0, y: 0, add: false });
+            g.fillStyle(0x252b38, 1); g.fillCircle(12, 12, 10);
+            g.fillStyle(DUSK_VISION.AMBER, 1); g.fillCircle(12, 12, 6.5);
+            g.fillStyle(0xfff1d0, 1); g.fillCircle(12, 12, 3);
+            g.generateTexture('vision_lamp', 24, 24);
+            g.destroy();
+        }
+    }
+
+    destroyAmbientLightPools() {
+        if (this.ambientLightPools) {
+            this.ambientLightPools.forEach(o => { if (o && o.scene) o.destroy(); });
+        }
+        this.ambientLightPools = [];
+        if (this.ambientLampProps) {
+            this.ambientLampProps.forEach(o => { if (o && o.scene) o.destroy(); });
+        }
+        this.ambientLampProps = [];
+    }
+
+    addAmbientPool(x, y, radius, alpha = 0.34, color = DUSK_VISION.AMBER) {
+        if (!this.scene || !this.textures.exists('vision_pool')) return null;
+        const img = this.add.image(x, y, 'vision_pool').setDepth(91)
+            .setBlendMode(Phaser.BlendModes.ADD)
+            .setTint(color)
+            .setAlpha(alpha)
+            .setScale(radius / 128);
+        if (!this.ambientLightPools) this.ambientLightPools = [];
+        this.ambientLightPools.push(img);
+        return img;
+    }
+
+    _spotBlocked(x, y, margin = 26) {
+        if (!this.walls) return false;
+        for (const wall of this.walls.getChildren()) {
+            if (!wall.body) continue;
+            if (x > wall.body.x - margin && x < wall.body.x + wall.body.width + margin &&
+                y > wall.body.y - margin && y < wall.body.y + wall.body.height + margin) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    refreshAmbientLightPools(roomData) {
+        this.destroyAmbientLightPools();
+        if (!roomData || !roomData.connections) return;
+        const theme = (this.roomGrid && this.roomGrid.theme) || 'STREET';
+
+        // Warm amber pools at doorways so exits read through the dusk
+        const doorSpots = {
+            north: { x: 400, y: 44 }, south: { x: 400, y: 556 },
+            east: { x: 756, y: 300 }, west: { x: 44, y: 300 }
+        };
+        Object.entries(roomData.connections || {}).forEach(([dir, target]) => {
+            if (target === null) return;
+            const p = doorSpots[dir];
+            if (p) this.addAmbientPool(p.x, p.y, 96, 0.30, DUSK_VISION.AMBER);
+        });
+        if (roomData.isExit && this.door && this.door.x >= 0) {
+            this.addAmbientPool(this.door.x, this.door.y, 128, 0.36, 0xffc56a);
+        }
+        if (roomData.hasRiskRoom && !roomData.riskRoomCleared) {
+            this.addAmbientPool(750, 500, 84, 0.24, 0xff8a4c);
+        }
+
+        // Warm pools from placed landmarks (streetlamps, store windows, church, indoor lamps)
+        const chunkProps = (roomData.chunk && Array.isArray(roomData.chunk.props)) ? roomData.chunk.props : [];
+        let propLampCount = 0;
+        chunkProps.forEach(p => {
+            if (!p || !p.type) return;
+            if (p.type === 'streetlamp') {
+                this.addAmbientPool(p.x, p.y - 6, 150, 0.42, DUSK_VISION.AMBER);
+                propLampCount++;
+            } else if (p.type === 'lamp_indoor' || p.type === 'apt_lamp') {
+                this.addAmbientPool(p.x, p.y - 8, 120, 0.34, DUSK_VISION.AMBER);
+            } else if (p.type === 'store') {
+                this.addAmbientPool(p.x, p.y + 22, 152, 0.34, 0xffc06a);
+            } else if (p.type === 'church') {
+                this.addAmbientPool(p.x, p.y + 18, 190, 0.40, 0xffc06a);
+            }
+        });
+
+        // Outdoor streetlamps: candidate spots, skip any embedded in walls
+        if (theme === 'STREET' || theme === 'ROOFTOP' || theme === 'CEMETERY') {
+            const candidates = theme === 'STREET'
+                ? [{ x: 120, y: 110 }, { x: 680, y: 490 }, { x: 690, y: 130 }, { x: 110, y: 490 }]
+                : theme === 'ROOFTOP'
+                    ? [{ x: 130, y: 130 }, { x: 670, y: 470 }, { x: 670, y: 130 }]
+                    : [{ x: 120, y: 300 }, { x: 680, y: 300 }, { x: 400, y: 120 }];
+            let placed = propLampCount;
+            for (const c of candidates) {
+                if (placed >= 3) break;
+                if (this._spotBlocked(c.x, c.y, 34)) continue;
+                const lamp = this.add.image(c.x, c.y, 'vision_lamp').setDepth(12).setScale(1.15);
+                if (!this.ambientLampProps) this.ambientLampProps = [];
+                this.ambientLampProps.push(lamp);
+                this.addAmbientPool(c.x, c.y, 150, 0.42, DUSK_VISION.AMBER);
+                placed++;
+            }
+        }
+
+        // Extraction beacon glow
+        if (this.extractionActive && this.door && this.door.x >= 0) {
+            this.addAmbientPool(this.door.x, this.door.y, 170, 0.44, 0xff6b4a);
+        }
+    }
+
+    getWallRects() {
+        const rects = [];
+        if (!this.walls || !this.walls.getChildren) return rects;
+        for (const wall of this.walls.getChildren()) {
+            if (!wall || !wall.body) continue;
+            rects.push({ x: wall.body.x, y: wall.body.y, width: wall.body.width, height: wall.body.height });
+        }
+        return rects;
+    }
+
+    /**
+     * Two-layer sight + proximity sound flags:
+     *  Layer 1: twilight-indigo overlay (0x141b29, 0.58 outdoors / 0.82 interiors) + amber ambient pools.
+     *  Layer 2: wall-occluded raycast vision cone reveals the world and masks enemies/loot.
+     *  Layer 3: unseen nearby enemies emit amber->crimson acoustic ripples (+ headset labels).
+     */
+    updateSuburbanDuskVision(time, input) {
+        if (!this.player || !this.player.active) return;
+        if (!this.darkness || !this.lightShape || !this.entityVisionShape) return;
+
+        const theme = (this.roomGrid && this.roomGrid.theme) || 'STREET';
+        this.duskBaseAlpha = getDuskAlpha(theme);
+        if (!this._duskPulseTween) this.darkness.setFillStyle(DUSK_VISION.OVERLAY_COLOR, this.duskBaseAlpha);
+
+        const stats = this.playerStats || {};
+        const headset = hasHeadset(stats);
+        const px = this.player.x;
+        const py = this.player.y;
+        const aim = (input && typeof input.aimAngle === 'number') ? input.aimAngle : this.getAimAngle();
+        const wallRects = this.getWallRects();
+        const coneRange = DUSK_VISION.CONE_RANGE;
+        const coneHalf = DUSK_VISION.CONE_HALF_ANGLE;
+        const polygon = computeVisionPolygon(px, py, aim, coneHalf, coneRange, wallRects, DUSK_VISION.CONE_RAYS);
+
+        // --- Layer 2 mask: reveal world inside sight polygon + close personal circle ---
+        this.lightShape.clear();
+        this.lightShape.fillStyle(0xffffff, 1);
+        this.lightShape.fillCircle(px, py, DUSK_VISION.CLOSE_VISIBLE_RADIUS + 12);
+        if (polygon.length > 1) {
+            this.lightShape.beginPath();
+            this.lightShape.moveTo(px, py);
+            for (const p of polygon) this.lightShape.lineTo(p.x, p.y);
+            this.lightShape.closePath();
+            this.lightShape.fillPath();
+        }
+
+        // Entity mask: same sightline polygon (threats materialize only inside the cone)
+        this.entityVisionShape.clear();
+        if (this.nvgOn) {
+            this.entityVisionShape.fillStyle(0xffffff, 1);
+            this.entityVisionShape.fillRect(0, 0, 800, 600);
+        } else {
+            this.entityVisionShape.fillStyle(0xffffff, 1);
+            this.entityVisionShape.fillCircle(px, py, DUSK_VISION.CLOSE_VISIBLE_RADIUS);
+            if (polygon.length > 1) {
+                this.entityVisionShape.beginPath();
+                this.entityVisionShape.moveTo(px, py);
+                for (const p of polygon) this.entityVisionShape.lineTo(p.x, p.y);
+                this.entityVisionShape.closePath();
+                this.entityVisionShape.fillPath();
+            }
+        }
+        this._applyEntityVisionMask();
+
+        // --- Soft feathered cone wash + warm player glow ---
+        const feather = this.visionFeatherGraphics;
+        if (feather) {
+            feather.clear();
+            if (!this.nvgOn) {
+                // Outer haze around the cone
+                this._drawConePolygon(feather, px, py, aim, coneHalf * 1.12, coneRange * 1.03, wallRects, 0xffd9a0, 0.055);
+                // Main warm cone
+                this._drawConePolygon(feather, px, py, aim, coneHalf, coneRange, wallRects, 0xfff0d2, 0.085);
+                // Bright inner core
+                this._drawConePolygon(feather, px, py, aim, coneHalf * 0.58, coneRange * 0.86, wallRects, 0xfff7e6, 0.075);
+                // Flashlight boosts the core when on
+                if (stats.hasFlashlight !== false && this.flashlightOn) {
+                    const flashRange = this.hasNoGoodArms() ? CONFIG.PLAYER.FLASHLIGHT_RANGE * 0.4 : CONFIG.PLAYER.FLASHLIGHT_RANGE;
+                    this._drawConePolygon(feather, px, py, aim, CONFIG.PLAYER.FLASHLIGHT_ANGLE, flashRange, wallRects, 0xfff3d6, 0.09);
+                }
+            }
+            if (this.playerGlow) {
+                this.playerGlow.setPosition(px, py);
+                this.playerGlow.setVisible(!this.nvgOn);
+                this.playerGlow.setAlpha(0.26);
+            }
+        }
+
+        // --- Layer 3: proximity sound flags for unseen enemies ---
+        this._drawAcousticFlags(time, px, py, aim, coneHalf, coneRange, wallRects, stats, headset);
+
+        // Keep legacy headset outline layer off — acoustic ripples/labels replace it
+        if (this.headsetSoundOutlines) {
+            this.headsetSoundOutlines.clear();
+            this.headsetSoundOutlines.setVisible(false);
+        }
+
+        // Mark in-cone enemies as revealed for health bars / alert markers
+        if (this.enemies && this.enemies.getChildren) {
+            for (const e of this.enemies.getChildren()) {
+                if (!e || !e.active || e.isCorpse) continue;
+                if (isPointInVision(e.x, e.y, px, py, aim, coneHalf, coneRange, wallRects)) {
+                    e.revealedByVisionCone = true;
+                } else {
+                    e.revealedByVisionCone = false;
+                }
+            }
+        }
+    }
+
+    _drawConePolygon(g, ox, oy, aim, halfAngle, range, wallRects, color, alpha) {
+        const pts = computeVisionPolygon(ox, oy, aim, halfAngle, range, wallRects, 36);
+        if (pts.length < 2) return;
+        g.fillStyle(color, alpha);
+        g.beginPath();
+        g.moveTo(ox, oy);
+        for (const p of pts) g.lineTo(p.x, p.y);
+        g.closePath();
+        g.fillPath();
+    }
+
+    _applyEntityVisionMask() {
+        if (!this.entityVisionMask) return;
+        const apply = (obj) => {
+            if (!obj || typeof obj.setMask !== 'function') return;
+            if (obj.__duskMaskApplied === this.entityVisionMask) return;
+            obj.setMask(this.entityVisionMask);
+            obj.__duskMaskApplied = this.entityVisionMask;
+        };
+        if (this.enemies) this.enemies.getChildren().forEach(apply);
+        if (this.pickups) this.pickups.getChildren().forEach(apply);
+        if (this.droppedInventoryItems) this.droppedInventoryItems.getChildren().forEach(apply);
+        if (this.skulls) this.skulls.getChildren().forEach(apply);
+    }
+
+    _drawAcousticFlags(time, px, py, aim, coneHalf, coneRange, wallRects, stats, headset) {
+        const g = this.acousticGraphics;
+        if (!g) return;
+        g.clear();
+        let labelIndex = 0;
+        const labels = this.acousticLabels || [];
+        labels.forEach(l => l.setVisible(false));
+
+        const hearingRadius = getHearingRadius(stats);
+        const enemies = (this.enemies && this.enemies.getChildren) ? this.enemies.getChildren() : [];
+        for (const e of enemies) {
+            if (!e || !e.active || e.isCorpse) continue;
+            const dx = e.x - px;
+            const dy = e.y - py;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+            if (dist > hearingRadius) continue;
+            // Seen enemies are drawn directly — sound flags are only for unseen threats
+            if (isPointInVision(e.x, e.y, px, py, aim, coneHalf, coneRange, wallRects)) continue;
+            if (dist <= DUSK_VISION.CLOSE_VISIBLE_RADIUS) continue;
+
+            const profile = acousticProfile(dist, hearingRadius);
+            const maxR = 26 + profile.intensity * 30;
+            const count = DUSK_VISION.RIPPLE_COUNT;
+            const seed = (e.__acousticSeed != null) ? e.__acousticSeed : (e.__acousticSeed = (e.x * 0.37 + e.y * 0.73) % profile.periodMs);
+            const lineAlphaBase = headset ? 0.34 : 0.24;
+            for (let k = 0; k < count; k++) {
+                const phase = (((time + seed + (k * profile.periodMs) / count) % profile.periodMs) + profile.periodMs) % profile.periodMs / profile.periodMs;
+                const r = 6 + phase * maxR;
+                const alpha = (1 - phase) * (lineAlphaBase + 0.52 * profile.intensity);
+                g.lineStyle(headset ? 2.5 : 2, profile.color, alpha);
+                g.strokeCircle(e.x, e.y, r);
+            }
+
+            if (headset && labelIndex < labels.length) {
+                const speed = e.body ? Math.sqrt(e.body.velocity.x * e.body.velocity.x + e.body.velocity.y * e.body.velocity.y) : 0;
+                const moving = speed > 10;
+                const recentFire = e.enemyType === 'bandit' && e.lastFired && (time - e.lastFired) < 450;
+                const state = e.enemyType === 'walker' ? e.walkerState
+                    : e.enemyType === 'bandit' ? e.banditState
+                    : e.enemyType === 'leaper' ? e.state : null;
+                const labelText = acousticLabelFor({ type: e.enemyType, state, moving, recentFire });
+                if (labelText) {
+                    const label = labels[labelIndex++];
+                    label.setText(labelText);
+                    label.setColor(labelText === 'GUNFIRE' ? '#ff6b5e' : '#ffd9a0');
+                    label.setPosition(e.x, e.y - 24);
+                    label.setVisible(true);
+                }
+            }
+        }
+    }
     
+    // ---- Suburban Dusk world presentation helpers -------------------------
+    _currentRoomData() {
+        if (this.inRiskRoom || !this.roomGrid || !this.roomGrid.rooms) return null;
+        return this.roomGrid.rooms[this.roomGrid.currentRoom] || null;
+    }
+
+    _clearRoomDecals() {
+        if (this.roomDecals) {
+            this.roomDecals.forEach(d => { if (d && d.scene) d.destroy(); });
+        }
+        this.roomDecals = [];
+    }
+
+    _clearRoomDecor() {
+        if (this.roomWallDecor) {
+            this.roomWallDecor.forEach(o => { if (o && o.scene) o.destroy(); });
+        }
+        this.roomWallDecor = [];
+        if (this.roomProps) {
+            this.roomProps.forEach(o => { if (o && o.scene) o.destroy(); });
+        }
+        this.roomProps = [];
+        this._clearRoomDecals();
+    }
+
+    /** Tiled wall body + offset south/east 3D shadow + crisp top highlight.
+     *  Physics uses an invisible static body matching the exact footprint so
+     *  collision + line-of-sight stay identical to the old stretched sprites. */
+    _createWallSegment(def) {
+        const sx = def.scaleX != null ? def.scaleX : (def.sx != null ? def.sx : 1);
+        const sy = def.scaleY != null ? def.scaleY : (def.sy != null ? def.sy : 1);
+        const w = Math.max(8, Math.round(WALL_TILE * sx));
+        const h = Math.max(8, Math.round(WALL_TILE * sy));
+        const x = def.x;
+        const y = def.y;
+
+        const body = this.walls.create(x, y, 'wall');
+        body.setVisible(false);
+        body.setDisplaySize(w, h);
+        body.refreshBody();
+        this.roomWalls.push(body);
+
+        const shadow = this.add.rectangle(x + 8, y + 10, w + 8, h + 8, 0x05070d, 0.56)
+            .setDepth(WALL_DEPTH - 0.6);
+        const tiles = this.add.tileSprite(x, y, w, h, this.textures.exists('dusk_wall') ? 'dusk_wall' : 'wall').setDepth(WALL_DEPTH);
+        if (def.tint) tiles.setTint(def.tint);
+        const topHighlight = this.add.rectangle(x, y - h / 2 + 2, w, 4, 0xe4eaf2, 0.66)
+            .setDepth(WALL_DEPTH + 0.1);
+        const rightBevel = this.add.rectangle(x + w / 2 - 1.5, y, 3, h, 0x070a10, 0.45)
+            .setDepth(WALL_DEPTH + 0.1);
+        const bottomShade = this.add.rectangle(x, y + h / 2 - 2, w, 4, 0x090c13, 0.45)
+            .setDepth(WALL_DEPTH + 0.1);
+        this.roomWallDecor.push(shadow, tiles, topHighlight, rightBevel, bottomShade);
+        return body;
+    }
+
+    _createRoomProp(prop) {
+        if (!prop || !prop.type) return;
+        if (prop.type === 'sidewalk') {
+            const ts = this.add.tileSprite(prop.x, prop.y, prop.w || 64, prop.h || 64, 'prop_sidewalk')
+                .setDepth(1.6).setAlpha(0.96);
+            this.roomProps.push(ts);
+            return;
+        }
+        let key = `prop_${prop.type}`;
+        if (DUSK_PROPS[prop.type]) {
+            const list = DUSK_PROPS[prop.type];
+            key = list[(prop.variant || 0) % list.length];
+        }
+        if (!this.textures.exists(key)) return;
+        const img = this.add.image(prop.x, prop.y, key)
+            .setScale(prop.scale || 1)
+            .setDepth(PROP_DEPTH + Math.min(1.4, (prop.y / 600) * 1.4));
+        if (prop.rot) img.setRotation(prop.rot);
+        this.roomProps.push(img);
+    }
+
+    _spawnDecalSprite(d) {
+        const keys = DECAL_TEXTURE_KEYS[d.type];
+        if (!keys) return null;
+        const key = keys[(d.variant || 0) % keys.length];
+        if (!this.textures.exists(key)) return null;
+        const alpha = d.type === 'scorch' ? 0.8 : (d.type === 'shell' ? 0.95 : 0.85);
+        const spr = this.add.image(d.x, d.y, key)
+            .setDepth(DECAL_DEPTH + (d.type === 'shell' ? 0.3 : (d.type === 'scorch' ? 0.05 : 0.2)))
+            .setAlpha(d.alpha != null ? d.alpha : alpha)
+            .setRotation(d.rot || 0)
+            .setScale(d.scale || 1);
+        this.roomDecals.push(spr);
+        return spr;
+    }
+
+    _seedRoomDecals(roomData) {
+        if (!roomData) return;
+        if (!Array.isArray(roomData.decals)) {
+            const theme = (this.roomGrid && this.roomGrid.theme) || 'STREET';
+            const rnd = _duskRng(1000 + (roomData.index || 0) * 97 + (roomData.chunk && roomData.chunk.id ? roomData.chunk.id.length : 0) * 13);
+            const outdoor = theme === 'STREET' || theme === 'ROOFTOP' || theme === 'CEMETERY';
+            const count = (theme === 'CEMETERY' || theme === 'SEWERS') ? 5 : 7;
+            const list = [];
+            for (let i = 0; i < count; i++) {
+                const r = rnd();
+                let type;
+                if (outdoor) type = r < 0.34 ? 'blood' : (r < 0.62 ? 'scorch' : 'shell');
+                else type = r < 0.44 ? 'blood' : (r < 0.6 ? 'scorch' : 'shell');
+                const keys = DECAL_TEXTURE_KEYS[type];
+                list.push({
+                    type,
+                    x: Math.round(70 + rnd() * 660),
+                    y: Math.round(90 + rnd() * 420),
+                    rot: rnd() * Math.PI * 2,
+                    scale: type === 'shell' ? 0.8 + rnd() * 0.5 : (type === 'scorch' ? 0.65 + rnd() * 0.4 : 0.7 + rnd() * 0.55),
+                    variant: Math.floor(rnd() * keys.length)
+                });
+            }
+            roomData.decals = list;
+        }
+        roomData.decals.forEach(d => this._spawnDecalSprite(d));
+    }
+
+    /** Add a persistent floor decal to the current room (cleared on room transition). */
+    addDecal(type, x, y, opts = {}) {
+        const keys = DECAL_TEXTURE_KEYS[type];
+        if (!keys) return null;
+        const d = {
+            type,
+            x: opts.x != null ? opts.x : Math.round(x),
+            y: opts.y != null ? opts.y : Math.round(y),
+            rot: opts.rot != null ? opts.rot : Math.random() * Math.PI * 2,
+            scale: opts.scale != null ? opts.scale : (type === 'shell' ? 0.85 + Math.random() * 0.45 : 0.85 + Math.random() * 0.3),
+            variant: opts.variant != null ? opts.variant : Math.floor(Math.random() * keys.length)
+        };
+        if (opts.alpha != null) d.alpha = opts.alpha;
+        const room = this._currentRoomData();
+        if (room) {
+            if (!Array.isArray(room.decals)) room.decals = [];
+            room.decals.push(d);
+            if (room.decals.length > 90) {
+                room.decals.splice(0, room.decals.length - 76);
+                this._clearRoomDecals();
+                room.decals.forEach(existing => this._spawnDecalSprite(existing));
+                return null;
+            }
+        }
+        return this._spawnDecalSprite(d);
+    }
+
     setupRoom(roomData) {
         // Clear existing room elements (walls, floor)
         if (this.roomFloor) this.roomFloor.destroy();
         if (this.roomOverlay) this.roomOverlay.destroy();
+        this.roomOverlay = null;
+        this._clearRoomDecor();
         if (this.roomWalls) {
             this.roomWalls.forEach(w => w.destroy());
         }
@@ -9593,26 +10997,34 @@ class GameScene extends Phaser.Scene {
         
         const chunk = roomData.chunk;
         
-        // Create floor
-        this.roomFloor = this.add.tileSprite(400, 300, 800, 600, chunk.floor).setDepth(0);
+        // Create floor — color-graded bright Kenney tiles toward muted twilight tones
+        const floorKey = this.textures.exists(`dusk_${chunk.floor}`) ? `dusk_${chunk.floor}` : chunk.floor;
+        this.roomFloor = this.add.tileSprite(400, 300, 800, 600, floorKey).setDepth(0);
+        if (floorKey === chunk.floor) {
+            const floorTint = FLOOR_TINTS[chunk.floor];
+            if (floorTint != null) this.roomFloor.setTint(floorTint);
+        }
         
-        // Create floor overlay if specified (for dark levels like cemetery)
+        // Create floor overlay if specified (for dark levels like cemetery); otherwise
+        // add a subtle cool twilight grade so the floor reads cohesive with the palette.
         if (chunk.floorOverlay) {
-            this.roomOverlay = this.add.rectangle(400, 300, 800, 600, chunk.floorOverlay.color, chunk.floorOverlay.alpha).setDepth(0);
+            this.roomOverlay = this.add.rectangle(400, 300, 800, 600, chunk.floorOverlay.color, chunk.floorOverlay.alpha).setDepth(0.5);
+        } else {
+            this.roomOverlay = this.add.rectangle(400, 300, 800, 600, 0x151d2c, 0.16).setDepth(0.5);
+        }
+
+        // Landmark props + persistent floor decals for this room
+        this._seedRoomDecals(roomData);
+        if (Array.isArray(chunk.props)) {
+            chunk.props.forEach(p => this._createRoomProp(p));
+        }
+        if (chunk.churchVisual && !(chunk.props || []).some(p => p && p.type === 'church')) {
+            this._createRoomProp({ type: 'church', x: 400, y: 104 });
         }
         
-        // Create church visual if specified
-        if (chunk.churchVisual) {
-            this.add.rectangle(400, 100, 400, 150, 0x222222, 0.5).setDepth(1);
-            this.add.text(400, 50, "CHURCH", { fontSize: '18px', fill: '#555' }).setOrigin(0.5).setDepth(2);
-        }
-        
-        // Create walls from chunk template
+        // Create walls from chunk template — tiled bodies with 3D shadows + highlights
         chunk.walls.forEach(wallDef => {
-            const wall = this.walls.create(wallDef.x, wallDef.y, 'wall');
-            wall.setScale(wallDef.scaleX || 1, wallDef.scaleY || 1).refreshBody();
-            if (wallDef.tint) wall.setTint(wallDef.tint);
-            this.roomWalls.push(wall);
+            this._createWallSegment(wallDef);
         });
         
         // Create doors to adjacent rooms
@@ -9714,12 +11126,17 @@ class GameScene extends Phaser.Scene {
         
         // Update minimap
         this.updateMinimap();
+        // Rebuild warm amber ambient pools for this room (doors / lamps / beacons)
+        this.refreshAmbientLightPools(roomData);
     }
 
     /** Create a crate with consistent depth/visibility so it always renders above floor. */
     createCrateAt(x, y, lootID) {
-        const crate = this.crates.create(x, y, 'crate').setScale(1).refreshBody().setData('lootID', lootID);
+        const crate = this.crates.create(x, y, 'crate').setScale(1.12).refreshBody().setData('lootID', lootID);
         crate.setDepth(10).setVisible(true);
+        const shadow = this.add.image(x, y + 8, 'ground_shadow')
+            .setDepth(GROUND_SHADOW_DEPTH).setAlpha(0.58).setDisplaySize(50, 23);
+        crate.on('destroy', () => { if (shadow && shadow.scene) shadow.destroy(); });
         return crate;
     }
 
@@ -9893,8 +11310,10 @@ class GameScene extends Phaser.Scene {
                 this.detectionRate = 20;
                 this.detectionDecay = 10;
                 this.stealthAlerted = false;
-                this.detectionBar = this.add.graphics().setDepth(150);
-                this.detectionText = this.add.text(400, 40, "STEALTH", { fontSize: '16px', fill: '#fff' }).setOrigin(0.5).setDepth(150);
+                withUiLayer(this, () => {
+                    this.detectionBar = this.add.graphics().setDepth(150);
+                    this.detectionText = this.add.text(400, 40, "STEALTH", { fontSize: '16px', fill: '#fff' }).setOrigin(0.5).setDepth(150);
+                });
                 
                 // Patrol enemies
                 this.patrolEnemies = [];
@@ -10203,6 +11622,8 @@ class GameScene extends Phaser.Scene {
             // Clear room-specific elements (but DON'T call setupRoom)
             if (this.roomFloor) this.roomFloor.destroy();
             if (this.roomOverlay) this.roomOverlay.destroy();
+            this.roomOverlay = null;
+            this._clearRoomDecor();
             if (this.roomWalls) this.roomWalls.forEach(w => w.destroy());
             this.roomWalls = [];
             if (this.roomDoors) this.roomDoors.forEach(d => d.destroy());
@@ -10216,8 +11637,8 @@ class GameScene extends Phaser.Scene {
             if (this.minimapGraphics) this.minimapGraphics.clear();
             
             // Create isolated risk room - simple arena with walls around edges
-            this.roomFloor = this.add.tileSprite(400, 300, 800, 600, 'floor_sewer').setDepth(0);
-            this.roomOverlay = this.add.rectangle(400, 300, 800, 600, 0x330000, 0.3).setDepth(0); // Red tint
+            this.roomFloor = this.add.tileSprite(400, 300, 800, 600, this.textures.exists('dusk_floor_sewer') ? 'dusk_floor_sewer' : 'floor_sewer').setDepth(0);
+            this.roomOverlay = this.add.rectangle(400, 300, 800, 600, 0x330000, 0.3).setDepth(0.5); // Red tint
             
             // Edge walls to contain the arena (no escape except exit door)
             const wallPositions = [
@@ -10231,14 +11652,17 @@ class GameScene extends Phaser.Scene {
                 { x: 400, y: 350, sx: 2, sy: 2 }
             ];
             wallPositions.forEach(wp => {
-                const wall = this.walls.create(wp.x, wp.y, 'wall');
-                wall.setScale(wp.sx, wp.sy).refreshBody();
-                wall.setTint(0x442222);
-                this.roomWalls.push(wall);
+                this._createWallSegment({ ...wp, tint: 0xa86452 });
             });
             
             // Mark that we're in risk room mode
             this.inRiskRoom = true;
+            // Scorched arena floor (ephemeral decals, not persisted to the main room)
+            for (let i = 0; i < 6; i++) {
+                this.addDecal(i % 2 ? 'scorch' : 'blood',
+                    90 + Math.random() * 620, 110 + Math.random() * 380,
+                    { scale: 0.8 + Math.random() * 0.4 });
+            }
             
             // Invisible main door placeholder
             this.door = this.physics.add.staticSprite(-100, -100, 'door');
@@ -10398,6 +11822,8 @@ class GameScene extends Phaser.Scene {
             // Clear risk room walls and floor
             if (this.roomFloor) this.roomFloor.destroy();
             if (this.roomOverlay) this.roomOverlay.destroy();
+            this.roomOverlay = null;
+            this._clearRoomDecor();
             if (this.roomWalls) this.roomWalls.forEach(w => w.destroy());
             this.roomWalls = [];
             if (this.door) { this.door.destroy(); this.door = null; }
@@ -10425,7 +11851,9 @@ class GameScene extends Phaser.Scene {
     
     createMinimap() {
         // Create minimap container in bottom-right corner (hidden until map pickup found)
-        this.minimapGraphics = this.add.graphics().setDepth(200).setScrollFactor(0);
+        withUiLayer(this, () => {
+            this.minimapGraphics = this.add.graphics().setDepth(200).setScrollFactor(0).setVisible(false);
+        });
         this.minimapX = 795;  // Far right edge
         this.minimapY = 595;  // Far bottom edge
         this.minimapRoomSize = 18;  // Slightly smaller rooms
@@ -10435,6 +11863,8 @@ class GameScene extends Phaser.Scene {
     
     updateMinimap() {
         if (!this.minimapGraphics || !this.roomGrid) return;
+        // HTML/CSS HUD owns the minimap when mounted (drawUI feeds it roomGrid every frame).
+        if (this.raidHud) return;
         
         this.minimapGraphics.clear();
         
@@ -10573,9 +12003,8 @@ class GameScene extends Phaser.Scene {
             this.walls.create(100, 150, 'wall').setScale(1, 3).refreshBody();
             this.walls.create(700, 150, 'wall').setScale(1, 3).refreshBody();
             
-            // Church interior visual
-            this.add.rectangle(400, 100, 400, 150, 0x222222, 0.5).setDepth(1);
-            this.add.text(400, 50, "CHURCH", { fontSize: '18px', fill: '#555' }).setOrigin(0.5).setDepth(2);
+            // Church interior visual — Suburban Dusk landmark (replaces gray placeholder)
+            this._createRoomProp({ type: 'church', x: 400, y: 104 });
             
             // Moonlight patches (detection zones - visual only, stealth handles mechanics)
             this.add.circle(300, 380, 40, 0xffffcc, 0.1).setDepth(1);
@@ -10694,8 +12123,10 @@ class GameScene extends Phaser.Scene {
             this.stealthAlerted = false;
             
             // Create detection UI
-            this.detectionBar = this.add.graphics().setDepth(150);
-            this.detectionText = this.add.text(400, 40, "STEALTH", { fontSize: '16px', fill: '#fff' }).setOrigin(0.5).setDepth(150);
+            withUiLayer(this, () => {
+                this.detectionBar = this.add.graphics().setDepth(150);
+                this.detectionText = this.add.text(400, 40, "STEALTH", { fontSize: '16px', fill: '#fff' }).setOrigin(0.5).setDepth(150);
+            });
             
             // Graveyard patrol enemies (stealth section)
             this.patrolEnemies = [];
@@ -11066,7 +12497,13 @@ class GameScene extends Phaser.Scene {
         if (this.extractionActive) return;
         this.extractionActive = true;
         sfx.extractionStart();
-        this.tweens.add({ targets: this.darkness, alpha: 0.2, duration: 500, yoyo: true, repeat: -1 });
+        this.duskBaseAlpha = getDuskAlpha(this.roomGrid ? this.roomGrid.theme : 'STREET');
+        this._duskPulseTween = this.tweens.add({
+            targets: this.darkness,
+            alpha: { from: this.duskBaseAlpha, to: this.duskBaseAlpha * 0.55 },
+            duration: 500, yoyo: true, repeat: -1
+        });
+        if (this.door && this.door.x >= 0) this.addAmbientPool(this.door.x, this.door.y, 170, 0.44, 0xff6b4a);
         this.showFloatingText(400, 300, "BEACON ONLINE! SURVIVE 15s!", 0xff0000);
         this.spawnEnemy('bandit', 100, 100);
         this.spawnEnemy('bandit', 700, 100);
@@ -11096,11 +12533,35 @@ class GameScene extends Phaser.Scene {
         this.cancelReload();
     }
 
+    /** Current aim angle (radians, world space) from the unified InputController. */
+    getAimAngle() {
+        if (this.inputState && typeof this.inputState.aimAngle === 'number') return this.inputState.aimAngle;
+        if (this.inputController) return this.inputController.getAimAngle();
+        return 0;
+    }
+
+    /** Fire the current weapon along the unified aim angle. */
+    fireAtAim() {
+        if (!this.player) return;
+        const angle = this.getAimAngle();
+        this.fireBullet({
+            x: this.player.x + Math.cos(angle) * 600,
+            y: this.player.y + Math.sin(angle) * 600
+        });
+    }
+
     update(time, delta) {
         // Inventory-only mode (hideout CHARACTER tab): no game loop
         if (this.inventoryOnlyMode) return;
         // Skip all updates during level transitions
         if (this.isTransitioning) return;
+
+        // Sample unified input once per frame (keyboard + mouse + touch)
+        const input = this.inputController ? this.inputController.update() : null;
+        this.inputState = input;
+
+        // Contextual interact popup + RELOAD visibility (hidden while paused/inventory)
+        this._syncInteractPrompt();
         
         // Door delay (both arms broken): complete after 1.5s — run every frame so delay always applies
         if (this.doorPending && this.time.now - this.doorPending.start >= 1500) {
@@ -11115,15 +12576,15 @@ class GameScene extends Phaser.Scene {
         }
         
         // Input handling (works even when paused for menu/inventory)
-        if (Phaser.Input.Keyboard.JustDown(this.keys.tab) || Phaser.Input.Keyboard.JustDown(this.keys.inv)) {
+        if (input.toggleInventory) {
             this.toggleInventory();
         }
-        if (Phaser.Input.Keyboard.JustDown(this.keys.esc)) {
+        if (input.pause) {
             if (this.isInventoryOpen) this.toggleInventory();
             else this.togglePause();
         }
 
-        if (Phaser.Input.Keyboard.JustDown(this.keys.nvg)) {
+        if (input.toggleNvg) {
             if (hasEquippedNvg(this.playerStats)) {
                 sfx.toggleNVG();
                 this.nvgOn = !this.nvgOn;
@@ -11141,22 +12602,22 @@ class GameScene extends Phaser.Scene {
             }
         }
 
-        // Laser sight toggle (L key)
-        if (Phaser.Input.Keyboard.JustDown(this.keys.visionDebug)) {
+        // Vision debug overlay toggle (V)
+        if (input.toggleVisionDebug) {
             this.showSensoryOverlay = !this.showSensoryOverlay;
             if (this.walkerVisionGraphics) this.walkerVisionGraphics.setVisible(this.showSensoryOverlay);
             if (this.leaperVisionGraphics) this.leaperVisionGraphics.setVisible(this.showSensoryOverlay);
         }
-        if (Phaser.Input.Keyboard.JustDown(this.keys.damageLog)) {
+        if (input.toggleDamageLog) {
             this.damageLogVisible = !this.damageLogVisible;
-            if (this.damageLogText) this.damageLogText.setVisible(this.damageLogVisible);
+            // Visibility is driven by the HTML/CSS HUD snapshot (see updateRaidHud).
         }
-        if (Phaser.Input.Keyboard.JustDown(this.keys.laser)) {
+        if (input.toggleLaser) {
             this.laserEnabled = !this.laserEnabled;
             sfx.click();
             this.showFloatingText(this.player.x, this.player.y - 40, this.laserEnabled ? "LASER ON" : "LASER OFF", 0xff0000);
         }
-        if (Phaser.Input.Keyboard.JustDown(this.keys.flashlight) && this.playerStats.hasFlashlight) {
+        if (input.toggleFlashlight && this.playerStats.hasFlashlight) {
             this.flashlightOn = !this.flashlightOn;
             sfx.click();
             this.showFloatingText(this.player.x, this.player.y - 40, this.flashlightOn ? "FLASHLIGHT ON" : "FLASHLIGHT OFF", 0xffffff);
@@ -11164,10 +12625,18 @@ class GameScene extends Phaser.Scene {
 
         if (this.isPaused) return;
 
+        // Mouse wheel weapon switch
+        if (input.wheelSwitch > 0) this.switchWeapon(1);
+        else if (input.wheelSwitch < 0) this.switchWeapon(-1);
+
         // Face aim direction (Kenney sprites face +X / right) + broken-arm sway
+        if (this.playerShadow && this.player && this.player.active) {
+            this.playerShadow.setPosition(this.player.x, this.player.y + 8);
+            this.playerShadow.setVisible(this.player.visible);
+            this.playerShadow.setAlpha(this.isDodging ? 0.34 : 0.62);
+        }
         if (this.player && this.player.active && !this.isInventoryOpen) {
-            const aim = this.input.activePointer;
-            let rot = Phaser.Math.Angle.Between(this.player.x, this.player.y, aim.worldX, aim.worldY);
+            let rot = input.aimAngle;
             const limbHpAim = this.playerStats.limbHp;
             const armBroken = limbHpAim && (limbHasBreak(limbHpAim, 'leftArm') || limbHasBreak(limbHpAim, 'rightArm'));
             if (armBroken) {
@@ -11178,10 +12647,15 @@ class GameScene extends Phaser.Scene {
             this.player.setRotation(rot);
         }
 
-        // Full auto: while holding fire with SMG/rifle, keep firing at rate of fire
-        if (this.holdingFire && (this.playerStats.currentWeapon === 'smg' || this.playerStats.currentWeapon === 'rifle')) {
-            this.fireBullet(this.input.activePointer);
+        // Fire: press edge fires once; holding keeps SMG/rifle firing at rate of fire
+        const isAutoWeapon = (this.playerStats.currentWeapon === 'smg' || this.playerStats.currentWeapon === 'rifle');
+        if (input.firePressed) {
+            this.fireAtAim();
+            if (isAutoWeapon) this.holdingFire = true;
+        } else if (input.fire && this.holdingFire && isAutoWeapon) {
+            this.fireAtAim();
         }
+        if (!input.fire) this.holdingFire = false;
 
         this.processBleedTick();
         this.processBloodAndInfection(time, delta);
@@ -11192,7 +12666,7 @@ class GameScene extends Phaser.Scene {
         this.enemies.getChildren().forEach(e => { e.revealedByFlashlight = false; });
         if (this.playerStats.hasFlashlight && this.flashlightOn) {
             const flashRange = this.hasNoGoodArms() ? CONFIG.PLAYER.FLASHLIGHT_RANGE * 0.4 : CONFIG.PLAYER.FLASHLIGHT_RANGE;
-            const angle = Phaser.Math.Angle.Between(this.player.x, this.player.y, this.input.activePointer.x, this.input.activePointer.y);
+            const angle = input.aimAngle;
             this.enemies.getChildren().forEach(e => {
                 if (!e.active) return;
                 const dist = Phaser.Math.Distance.Between(this.player.x, this.player.y, e.x, e.y);
@@ -11310,39 +12784,13 @@ class GameScene extends Phaser.Scene {
             }
         }
 
-        // Update lighting (with safety check for scene transitions)
-        if (this.lightShape && this.lightShape.scene) {
-            this.lightShape.clear();
-            const armor = this.playerStats.armor || {};
-            const headsetEquipped = (armor.head && armor.head.itemId === 'headset') || (armor.ears && armor.ears.itemId === 'headset');
-            const baseRadius = CONFIG.PLAYER.LIGHT_RADIUS;
-            this.lightShape.fillStyle(0xffffff, 1);
-            this.lightShape.fillCircle(this.player.x, this.player.y, baseRadius);
-            // Headset: sound-oriented — no alpha ring; blue outlines for enemies in sound radius (similar to leaper gunshot hearing, doubled so you see them before they jump)
-            if (headsetEquipped) {
-                const soundRadius = (CONFIG.ENEMIES.LEAPER && CONFIG.ENEMIES.LEAPER.SOUND_RADIUS) ? CONFIG.ENEMIES.LEAPER.SOUND_RADIUS * 2 : baseRadius * 4;  // 360 or 240
-                this.headsetSoundOutlines.clear();
-                this.headsetSoundOutlines.lineStyle(2, 0x0088ff, 1);
-                this.enemies.getChildren().forEach(e => {
-                    if (!e.active) return;
-                    const dist = Phaser.Math.Distance.Between(this.player.x, this.player.y, e.x, e.y);
-                    if (dist <= soundRadius) {
-                        this.headsetSoundOutlines.strokeCircle(e.x, e.y, 18);
-                    }
-                });
-                this.headsetSoundOutlines.setVisible(true);
-            } else {
-                if (this.headsetSoundOutlines) {
-                    this.headsetSoundOutlines.clear();
-                    this.headsetSoundOutlines.setVisible(false);
-                }
-            }
+        // Suburban Dusk two-layer sight + proximity sound flags
+        if (this.player && this.player.active && this.darkness && this.lightShape && this.lightShape.scene) {
+            this.updateSuburbanDuskVision(time, input);
+            // Flashlight cone still rouses walkers that it touches (existing behavior)
             if (this.playerStats.hasFlashlight && this.flashlightOn) {
                 const flashRange = this.hasNoGoodArms() ? CONFIG.PLAYER.FLASHLIGHT_RANGE * 0.4 : CONFIG.PLAYER.FLASHLIGHT_RANGE;
-                const angle = Phaser.Math.Angle.Between(this.player.x, this.player.y, this.input.activePointer.x, this.input.activePointer.y);
-                this.lightShape.fillStyle(0xffffff);
-                this.lightShape.slice(this.player.x, this.player.y, flashRange, angle - CONFIG.PLAYER.FLASHLIGHT_ANGLE, angle + CONFIG.PLAYER.FLASHLIGHT_ANGLE);
-                this.lightShape.fill();
+                const angle = input.aimAngle;
                 this.enemies.getChildren().forEach(e => {
                     if (!e.active) return;
                     const dist = Phaser.Math.Distance.Between(this.player.x, this.player.y, e.x, e.y);
@@ -11371,8 +12819,8 @@ class GameScene extends Phaser.Scene {
                 this.recoverFromKnockdown();
             } else {
                 this.pinnedBy.setPosition(this.player.x, this.player.y);
-                if (Phaser.Input.Keyboard.JustDown(this.keys.space) && !this.hasBothArmsBlacked()) this.recoverFromKnockdown();
-                else if (Phaser.Input.Keyboard.JustDown(this.keys.space) && this.hasBothArmsBlacked()) this.showFloatingText(this.player.x, this.player.y - 50, "ARMS DESTROYED - CAN'T BREAK FREE", 0xff0000);
+                if (input.dodge && !this.hasBothArmsBlacked()) this.recoverFromKnockdown();
+                else if (input.dodge && this.hasBothArmsBlacked()) this.showFloatingText(this.player.x, this.player.y - 50, "ARMS DESTROYED - CAN'T BREAK FREE", 0xff0000);
                 else {
                     const cfg = CONFIG.ENEMIES.LEAPER;
                     const interval = cfg.PIN_DAMAGE_INTERVAL_MS != null ? cfg.PIN_DAMAGE_INTERVAL_MS : 1000;
@@ -11423,33 +12871,33 @@ class GameScene extends Phaser.Scene {
             }
         });
 
-        // Dodge roll (SPACE when not pinned)
-        if (Phaser.Input.Keyboard.JustDown(this.keys.space) && !this.isDodging) {
+        // Dodge roll (SPACE / Dodge button when not pinned)
+        if (input.dodge && !this.isDodging) {
             this.performDodgeRoll();
         }
         
-        // Reload (R key)
-        if (Phaser.Input.Keyboard.JustDown(this.keys.reload)) {
+        // Reload (R key / Reload button)
+        if (input.reload) {
             this.startReload();
         }
         
         // Grenade (G key)
-        if (Phaser.Input.Keyboard.JustDown(this.keys.grenade)) {
+        if (input.throwGrenade) {
             this.throwGrenade();
         }
         
         // Consumables (1, 2, 3 keys)
-        if (Phaser.Input.Keyboard.JustDown(this.keys.consumable1)) {
+        if (input.useConsumable1) {
             this.useConsumable(0);
         }
-        if (Phaser.Input.Keyboard.JustDown(this.keys.consumable2)) {
+        if (input.useConsumable2) {
             this.useConsumable(1);
         }
-        if (Phaser.Input.Keyboard.JustDown(this.keys.consumable3)) {
+        if (input.useConsumable3) {
             this.useConsumable(2);
         }
 
-        if (Phaser.Input.Keyboard.JustDown(this.keys.crouch)) {
+        if (input.crouch) {
             this.isCrouching = !this.isCrouching;
         }
 
@@ -11468,7 +12916,7 @@ class GameScene extends Phaser.Scene {
 
             if (this.isCrouching) {
                 speed = CONFIG.PLAYER.CROUCH_SPEED * this.speedMultiplier;
-            } else if ((this.cursors.shift.isDown || this.wasd.SHIFT.isDown) && this.playerStats.stamina > 0 && !oneLegBlacked && !bothLegsBlacked) {
+            } else if (input.sprint && this.playerStats.stamina > 0 && !oneLegBlacked && !bothLegsBlacked) {
                 speed = CONFIG.PLAYER.SPRINT_SPEED * this.speedMultiplier;
                 this.playerStats.stamina -= CONFIG.PLAYER.STAMINA_DRAIN;
             } else if (this.playerStats.stamina < this.playerStats.maxStamina) {
@@ -11477,10 +12925,8 @@ class GameScene extends Phaser.Scene {
 
             let vx = 0, vy = 0;
             if (!bothLegsBlacked) {
-                if (this.cursors.left.isDown || this.wasd.A.isDown) vx = -1;
-                else if (this.cursors.right.isDown || this.wasd.D.isDown) vx = 1;
-                if (this.cursors.up.isDown || this.wasd.W.isDown) vy = -1;
-                else if (this.cursors.down.isDown || this.wasd.S.isDown) vy = 1;
+                vx = input.moveX;
+                vy = input.moveY;
             }
 
             if (oneLegBlacked) {
@@ -11490,11 +12936,12 @@ class GameScene extends Phaser.Scene {
                 else speed *= 0.5;
             }
 
-            const wasSprintBeforeBreak = !this.isCrouching && !oneLegBlacked && (this.cursors.shift.isDown || this.wasd.SHIFT.isDown) && this.playerStats.stamina > 0;
+            const wasSprintBeforeBreak = !this.isCrouching && !oneLegBlacked && input.sprint && this.playerStats.stamina > 0;
 
-            if (vx !== 0 || vy !== 0) {
-                const len = Math.sqrt(vx * vx + vy * vy);
-                this.player.setVelocity((vx / len) * speed, (vy / len) * speed);
+            if (Math.abs(vx) > 0.001 || Math.abs(vy) > 0.001) {
+                // moveX/moveY are already a normalized vector scaled by analog
+                // magnitude (keyboard = unit length, touch stick = 0..1).
+                this.player.setVelocity(vx * speed, vy * speed);
                 if (!this.silentFootsteps && !this.isCrouching) {
                     const isRunning = wasSprintBeforeBreak && !oneLegBlacked;
                     const isLimping = oneLegBlacked || oneLegBroken;
@@ -11522,9 +12969,9 @@ class GameScene extends Phaser.Scene {
                 }
             }
 
-            if (Phaser.Input.Keyboard.JustDown(this.keys.melee)) this.meleeAttack();
-            if (Phaser.Input.Keyboard.JustDown(this.keys.switch)) this.switchWeapon();
-            if (Phaser.Input.Keyboard.JustDown(this.keys.interact)) {
+            if (input.melee) this.meleeAttack();
+            if (input.switchWeapon) this.switchWeapon();
+            if (input.interact) {
                 if (this.currentLevel === 2 && this.checkDebris()) return;
                 if ((this.currentLevel === 5 || this.currentLevel === 7) && this.checkSwitch()) return;
                 if (this.checkDoor()) return;
@@ -11574,7 +13021,7 @@ class GameScene extends Phaser.Scene {
         sfx.melee();
 
         const slash = this.add.sprite(this.player.x, this.player.y, 'slash').setTint(0xffffff).setDepth(20);
-        const angle = Phaser.Math.Angle.Between(this.player.x, this.player.y, this.input.activePointer.x, this.input.activePointer.y);
+        const angle = this.getAimAngle();
         slash.setRotation(angle);
         const vec = this.physics.velocityFromRotation(angle, 40);
         slash.setPosition(this.player.x + vec.x, this.player.y + vec.y);
@@ -12133,6 +13580,8 @@ class GameScene extends Phaser.Scene {
     }
 
     showDeathRecap(recap) {
+        this._setHudVisible(false);
+        this._uiLayerDepth = (this._uiLayerDepth || 0) + 1;
         const depth = 2000;
         const overlay = this.add.rectangle(400, 300, 800, 600, 0x000000, 0.72).setScrollFactor(0).setDepth(depth);
         const panel = this.add.rectangle(400, 300, 420, 340, 0x1a1a1a, 0.95).setStrokeStyle(2, 0xaa2222).setScrollFactor(0).setDepth(depth + 1);
@@ -12168,6 +13617,7 @@ class GameScene extends Phaser.Scene {
             }
         };
         this.input.keyboard.on('keydown', this._deathRecapKeyHandler);
+        this._uiLayerDepth = Math.max(0, (this._uiLayerDepth || 1) - 1);
     }
 
     continueAfterDeathRecap() {
@@ -12740,6 +14190,8 @@ class GameScene extends Phaser.Scene {
     }
     
     showLevelCompleteChoice() {
+        this._setHudVisible(false);
+        this._uiLayerDepth = (this._uiLayerDepth || 0) + 1;
         const LEVEL_NAMES = ['', 'Street', 'Apartment', 'Rooftop', 'Sewers', 'Hospital', 'Mall', 'Cemetery'];
         const currentName = LEVEL_NAMES[this.currentLevel];
         const nextName = LEVEL_NAMES[this.currentLevel + 1] || 'Unknown';
@@ -12819,6 +14271,7 @@ class GameScene extends Phaser.Scene {
         const hintText = this.add.text(400, 480, 'ENTER = Continue  |  ESC = Hideout', { 
             fontSize: '14px', fill: '#666666' 
         }).setOrigin(0.5).setDepth(501);
+        this._uiLayerDepth = Math.max(0, (this._uiLayerDepth || 1) - 1);
     }
 
     winGame() {
@@ -12827,6 +14280,7 @@ class GameScene extends Phaser.Scene {
         this.cleanupTimerEvents();
         this.extractionActive = false;
         this.physics.pause();
+        this._setHudVisible(false);
         this.levelText.setText("EXTRACTED!").setAlpha(1);
         if (this.uiGraphics) this.uiGraphics.clear();
         
@@ -12915,6 +14369,127 @@ class GameScene extends Phaser.Scene {
         this.time.delayedCall(CONFIG.TIMINGS.DEATH_RESTART, () => {
             this.scene.start('HideoutScene', { stats: this.playerStats });
         });
+    }
+
+    /**
+     * Nearest interactable descriptor for the Contextual Interact Popup Pill.
+     * Priority mirrors the F-key handler: doors → switches/debris → exit door →
+     * crates (SEARCH) → bodies (LOOT) → ground pickups/mags (PICK UP).
+     * Returns null whenever nothing interactable is in range.
+     */
+    getInteractTarget() {
+        const p = this.player;
+        if (!p || !p.active) return null;
+        const D = CONFIG.DISTANCES;
+        const range = (x, y, r) => Phaser.Math.Distance.Between(p.x, p.y, x, y) < r;
+
+        // Room transition doors
+        if (this.roomGrid && this.roomDoors) {
+            for (const roomDoor of this.roomDoors) {
+                if (range(roomDoor.x, roomDoor.y, D.DOOR)) {
+                    return { kind: 'door', action: 'open', label: 'DOOR' };
+                }
+            }
+        }
+        // Risk room door + exit door
+        if (this.riskDoor && !this.inRiskRoom && range(this.riskDoor.x, this.riskDoor.y, D.DOOR)) {
+            return { kind: 'door', action: 'open', label: 'RISK ROOM DOOR' };
+        }
+        if (this.inRiskRoom && this.riskRoomExitDoor && range(this.riskRoomExitDoor.x, this.riskRoomExitDoor.y, D.DOOR)) {
+            return { kind: 'door', action: 'open', label: 'RISK ROOM EXIT' };
+        }
+        // Level 2 burning debris
+        if (this.currentLevel === 2 && this.debrisBlock && this.debrisBlock.active
+            && range(this.debrisBlock.x, this.debrisBlock.y, D.DEBRIS)) {
+            return { kind: 'switch', label: 'DEBRIS' };
+        }
+        // Extraction switches (boss levels 5 & 7)
+        if (this.currentLevel === 5 || this.currentLevel === 7) {
+            const s = this.switches && this.switches.getFirstAlive();
+            if (s && range(s.x, s.y, D.INTERACT)) {
+                return { kind: 'switch', label: 'EXTRACTION SWITCH' };
+            }
+        }
+        // Level exit door (exit room only when using the room grid; level 7 is switch-only)
+        let exitAllowed = this.currentLevel !== 7;
+        if (exitAllowed && this.roomGrid) {
+            const currentRoom = this.roomGrid.rooms && this.roomGrid.rooms[this.roomGrid.currentRoom];
+            exitAllowed = !!(currentRoom && currentRoom.isExit);
+        }
+        if (exitAllowed && this.door && this.door.active && this.door.x >= 0
+            && range(this.door.x, this.door.y, D.DOOR)) {
+            return { kind: 'exit', label: 'NEXT LEVEL' };
+        }
+
+        // Lootable crates / containers
+        if (this.crates) {
+            let best = null;
+            let bestD = D.INTERACT;
+            for (const c of this.crates.getChildren()) {
+                if (!c.active) continue;
+                const d = Phaser.Math.Distance.Between(p.x, p.y, c.x, c.y);
+                if (d < bestD) { best = c; bestD = d; }
+            }
+            if (best) return { kind: 'container', label: 'CRATE' };
+        }
+
+        // Lootable bodies
+        if (this.skulls) {
+            let best = null;
+            let bestD = D.INTERACT;
+            for (const s of this.skulls.getChildren()) {
+                if (!s.active) continue;
+                const d = Phaser.Math.Distance.Between(p.x, p.y, s.x, s.y);
+                if (d < bestD) { best = s; bestD = d; }
+            }
+            if (best) return { kind: 'body', label: 'BODY' };
+        }
+
+        // Ground pickups / dropped mags (F-pickup drops and auto-pickup sprites)
+        for (const group of [this.droppedInventoryItems, this.pickups]) {
+            if (!group) continue;
+            let best = null;
+            let bestD = D.INTERACT;
+            for (const item of group.getChildren()) {
+                if (!item.active) continue;
+                const d = Phaser.Math.Distance.Between(p.x, p.y, item.x, item.y);
+                if (d < bestD) { best = item; bestD = d; }
+            }
+            if (best) return { kind: 'pickup', label: this._pickupLabel(best.getData ? best.getData('type') : null) };
+        }
+
+        return null;
+    }
+
+    _pickupLabel(type) {
+        const id = (type && typeof type === 'object') ? type.itemId : type;
+        if (!id) return 'ITEM';
+        try {
+            const cfg = getInventoryItemConfig(id);
+            if (cfg && (cfg.label || cfg.name)) return String(cfg.label || cfg.name).toUpperCase();
+        } catch (e) { /* fall through to id */ }
+        return String(id).replace(/^mag_/, '').replace(/_/g, ' ').toUpperCase() || 'ITEM';
+    }
+
+    _syncInteractPrompt() {
+        if (this.interactPrompt) {
+            const blocked = this.isPaused || this.isInventoryOpen || this.isTransitioning
+                || !this.player || !this.player.active;
+            if (blocked) this.interactPrompt.hide();
+            else this.interactPrompt.setTarget(this.getInteractTarget());
+        }
+        // Touch RELOAD pill only exists when a firearm is actually slotted.
+        if (this.inputController && typeof this.inputController.setReloadVisible === 'function') {
+            let hasFirearm = false;
+            try {
+                const slotted = this.getSlottedWeaponList();
+                hasFirearm = !!(slotted && slotted.length);
+            } catch (e) { hasFirearm = false; }
+            if (hasFirearm !== this._reloadBtnVisible) {
+                this._reloadBtnVisible = hasFirearm;
+                this.inputController.setReloadVisible(hasFirearm);
+            }
+        }
     }
 
     tryInteract() {
@@ -13211,7 +14786,7 @@ class GameScene extends Phaser.Scene {
                 break;
             case 'headset':
                 sfx.loot();
-                this.playerStats.armor.head = { name: 'HEADSET', durability: 30, maxDurability: 30, itemId: 'headset' };
+                this.playerStats.armor.ears = { name: 'HEADSET', durability: 30, maxDurability: 30, itemId: 'headset' };
                 txt = "HEADSET EQUIPPED"; col = 0x00ff00;
                 break;
             case 'vest':
@@ -13318,11 +14893,99 @@ class GameScene extends Phaser.Scene {
         });
     }
 
+    /** Build the HUD snapshot from live game state and push it to the HTML/CSS overlay. */
+    updateRaidHud() {
+        if (!this.raidHud || !this.playerStats) return;
+        const ps = this.playerStats;
+        const weapon = ps.currentWeapon;
+        const magWeaponsHud = ['pistol', 'smg', 'rifle'];
+        const weaponCfg = CONFIG.WEAPONS[String(weapon || '').toUpperCase()];
+        const ammo = formatAmmo({
+            weapon,
+            equippedMag: magWeaponsHud.includes(weapon) ? getEquippedMag(ps, weapon) : null,
+            magazineRounds: ps.magazines ? ps.magazines[weapon] : 0,
+            magSize: weaponCfg ? weaponCfg.MAG_SIZE : 0,
+            reserve: getReserveAmmoCount(ps, weapon)
+        });
+
+        const extractStatus = this.getExtractPressureStatus();
+        const limitMs = (CONFIG.TIMINGS && CONFIG.TIMINGS.RAID_LIMIT_MS) || (8 * 60 * 1000);
+        const warnMs = (CONFIG.TIMINGS && CONFIG.TIMINGS.RAID_TIMER_WARN_MS) || (60 * 1000);
+        const elapsed = Date.now() - (this.levelStartTime || Date.now());
+        const remainingMs = Math.max(0, limitMs - elapsed);
+
+        const limbHp = ps.limbHp || {};
+        let bleedingCount = 0;
+        Object.values(limbHp).forEach((limb) => {
+            const fx = (limb && Array.isArray(limb.effects)) ? limb.effects : [];
+            if (fx.includes('major_bleed') || fx.includes('minor_bleed')) bleedingCount++;
+        });
+        const limbFlash = (this.limbHudFlash && this.time.now < this.limbHudFlash.until)
+            ? this.limbHudFlash.limbId
+            : null;
+
+        const ws = ps.weaponSlots || {};
+        const weaponSlotLabel = ws.primary === weapon ? 'PRIMARY'
+            : ws.secondary === weapon ? 'SECONDARY'
+                : ws.sidearm === weapon ? 'SIDEARM'
+                    : ws.melee === weapon ? 'MELEE' : '';
+
+        let log = null;
+        if (this.damageLogVisible) {
+            log = (this.damageLog || []).map(e => {
+                if (e.mitigated) return 'ARMOR';
+                const limbName = (e.limbId && LIMB_DISPLAY_NAMES[e.limbId]) ? LIMB_DISPLAY_NAMES[e.limbId] : (e.limbId || '?');
+                const outcomeStr = (e.outcome && e.outcome !== 'damage_only') ? ` (${e.outcome})` : '';
+                return `${e.damage} ${limbName}${outcomeStr}`;
+            });
+        }
+
+        const levelCfg = (CONFIG.LEVEL_GRIDS && CONFIG.LEVEL_GRIDS[this.currentLevel]) || null;
+
+        this.raidHud.update({
+            level: this.currentLevel,
+            levelName: levelCfg ? levelCfg.theme : '',
+            hp: ps.hp,
+            maxHp: ps.maxHp,
+            blood: ps.blood,
+            maxBlood: ps.maxBlood || 100,
+            stamina: ps.stamina,
+            maxStamina: ps.maxStamina,
+            infection: ps.infection || 0,
+            bleedingCount,
+            limbHp,
+            limbFlash,
+            consumables: Array.isArray(ps.consumables) ? ps.consumables.slice(0, 3) : [null, null, null],
+            weapon,
+            ammo,
+            weaponSlotLabel,
+            reloading: !!this.isReloading,
+            hasHeadset: hasHeadset(ps),
+            hasFlashlight: !!ps.hasFlashlight,
+            flashlightOn: !!this.flashlightOn,
+            hasNvg: hasEquippedNvg(ps),
+            grenades: getUsableGrenadeCount(ps),
+            objective: { label: extractStatus.label, kind: extractStatus.kind, progress: extractStatus.progress },
+            clock: this.formatRunClock(remainingMs),
+            clockWarn: remainingMs <= warnMs,
+            minimap: { hasMap: !!this.hasMap, inRiskRoom: !!this.inRiskRoom, roomGrid: this.roomGrid },
+            log
+        });
+    }
+
     drawUI() {
         if (!this.uiGraphics) return;
-        const ui = CONFIG.UI;
         this.uiGraphics.clear();
         ensureLimbVisStats(this.playerStats);
+
+        // HTML/CSS overlay owns all HUD chrome; legacy canvas drawing below is fallback only.
+        if (this.raidHud) {
+            if (this.raidHud.root.hidden) this.raidHud.setVisible(true);
+            this.updateRaidHud();
+            return;
+        }
+
+        const ui = CONFIG.UI;
 
         // HP Bar
         this.uiGraphics.fillStyle(0x000000, 0.5);
@@ -13489,15 +15152,17 @@ class GameScene extends Phaser.Scene {
             // Slot number
             if (!this.consumableSlotTexts) {
                 this.consumableSlotTexts = [];
-                for (let j = 0; j < 3; j++) {
-                    const numText = this.add.text(20 + j * (slotSize + slotSpacing), slotY + slotSize + 2, `${j + 1}`, 
-                        { fontSize: '12px', fill: '#888' }).setDepth(101);
-                    this.consumableSlotTexts.push(numText);
-                    
-                    const iconText = this.add.text(20 + j * (slotSize + slotSpacing) + slotSize/2 - 8, slotY + 8, '', 
-                        { fontSize: '18px' }).setDepth(101);
-                    this.consumableSlotTexts.push(iconText);
-                }
+                withUiLayer(this, () => {
+                    for (let j = 0; j < 3; j++) {
+                        const numText = this.add.text(20 + j * (slotSize + slotSpacing), slotY + slotSize + 2, `${j + 1}`, 
+                            { fontSize: '12px', fill: '#888' }).setDepth(101);
+                        this.consumableSlotTexts.push(numText);
+                        
+                        const iconText = this.add.text(20 + j * (slotSize + slotSpacing) + slotSize/2 - 8, slotY + 8, '', 
+                            { fontSize: '18px' }).setDepth(101);
+                        this.consumableSlotTexts.push(iconText);
+                    }
+                });
             }
             
             // Update slot icon
@@ -13524,9 +15189,8 @@ class GameScene extends Phaser.Scene {
         const modEffects = this.weaponModEffects?.[weapon];
         if (!modEffects || !modEffects.hasLaser) return;
         
-        // Draw laser line from player to mouse pointer
-        const pointer = this.input.activePointer;
-        const angle = Phaser.Math.Angle.Between(this.player.x, this.player.y, pointer.x, pointer.y);
+        // Draw laser line from player to aim direction
+        const angle = this.getAimAngle();
         
         // Calculate laser endpoint (limited range of 300 pixels)
         const laserRange = 300;
@@ -13546,6 +15210,12 @@ class GameScene extends Phaser.Scene {
     }
     
     shutdown() {
+        // Tear down unified input (keyboard/pointer listeners + touch overlay)
+        if (this.inputController) {
+            this.inputController.destroy();
+            this.inputController = null;
+        }
+        this.inputState = null;
         // Clean up keyboard handlers from level complete choice
         if (this.levelChoiceEnterHandler) {
             this.input.keyboard.off('keydown-ENTER', this.levelChoiceEnterHandler);
@@ -13561,6 +15231,8 @@ class GameScene extends Phaser.Scene {
         
         // Clear consumable slot texts reference
         this.consumableSlotTexts = null;
+        if (this._disposeGameStage) this._disposeGameStage();
+        if (this._disposeFixedStage) this._disposeFixedStage();
     }
 }
 
@@ -13577,13 +15249,19 @@ const config = {
         default: 'arcade',
         arcade: { gravity: { y: 0 } }
     },
-    scene: [MainMenuScene, GameScene, HideoutScene],
+    scene: [MainMenuScene, GameScene, HideoutScene, SuburbsScene],
+    // Responsive landscape: canvas fills the viewport (CSS 100vw/100dvh).
+    // Scenes manage their own camera framing against the 800x600 design space
+    // (see src/viewport.js).
     scale: {
-        mode: Phaser.Scale.FIT,
-        autoCenter: Phaser.Scale.CENTER_BOTH
+        mode: Phaser.Scale.RESIZE,
+        autoCenter: Phaser.Scale.NO_CENTER,
+        expandParent: false
     }
 };
 
 const game = new Phaser.Game(config);
+// Debug/headless-test handle (read-only inspection from devtools / smoke scripts).
+window.__game = game;
 // Block browser right-click on the entire document (menus + in-game) so right-click can be used for game actions
 document.addEventListener('contextmenu', function (e) { e.preventDefault(); }, true);

@@ -1,3 +1,4 @@
+import './ui/tokens.css';
 import Phaser from 'phaser';
 
 // Legacy game.js expects a global Phaser (was CDN script tag).

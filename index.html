@@ -2,17 +2,173 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Zombies - Build 24.1 (Streamlined UI)</title>
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect fill='%2322aa22' width='32' height='32'/><text x='16' y='22' font-size='18' text-anchor='middle' fill='%23000'>Z</text></svg>">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="theme-color" content="#0b0d10">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <title>Zombies - Build 24.1 (Suburban Dusk UI)</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect fill='%230b0d10' width='32' height='32'/><text x='16' y='23' font-size='20' font-family='Arial Narrow, Arial' font-weight='700' text-anchor='middle' fill='%23e2a447'>Z</text></svg>">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
     <style>
-        body { margin: 0; padding: 0; background-color: #000000; overflow: hidden; }
-        #game-container { width: 100%; height: 100%; }
-        canvas { display: block; margin: 0 auto; }
+        :root {
+            --safe-top: env(safe-area-inset-top, 0px);
+            --safe-right: env(safe-area-inset-right, 0px);
+            --safe-bottom: env(safe-area-inset-bottom, 0px);
+            --safe-left: env(safe-area-inset-left, 0px);
+            --bg-void: #0b0d10;
+        }
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            background-color: #000000;
+            overflow: hidden;
+            overscroll-behavior: none;
+            touch-action: none;
+            user-select: none;
+            -webkit-user-select: none;
+            -webkit-touch-callout: none;
+            -webkit-tap-highlight-color: transparent;
+        }
+        body {
+            position: fixed;
+            inset: 0;
+            background-color: var(--bg-void);
+        }
+        #game-container {
+            position: fixed;
+            inset: 0;
+            width: 100vw;
+            height: 100vh;
+            height: 100dvh;
+            padding: 0;
+            padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+            box-sizing: border-box;
+        }
+        canvas {
+            display: block;
+            margin: 0 auto;
+            touch-action: none;
+        }
+        /* HTML/CSS UI overlay root: every menu + HUD panel mounts here, above the canvas. */
+        #ui-root {
+            position: fixed;
+            inset: 0;
+            z-index: 950;
+            pointer-events: none;
+            overflow: hidden;
+        }
+        /* Landscape-lock hint for portrait phones (touch devices only). */
+        #rotate-hint {
+            display: none;
+            position: fixed;
+            inset: 0;
+            z-index: 2000;
+            flex-direction: column;
+            gap: 16px;
+            align-items: center;
+            justify-content: center;
+            background: rgba(11, 13, 16, 0.96);
+            color: #e2a447;
+            font-family: 'Barlow Condensed', 'Arial Narrow', Arial, sans-serif;
+            font-size: 24px;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            pointer-events: auto;
+            text-align: center;
+            padding: 24px;
+        }
+        #rotate-hint .rh-sub {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 12px;
+            color: #9aa3ad;
+            text-transform: none;
+            letter-spacing: 0;
+            max-width: 300px;
+            line-height: 1.5;
+        }
+        #rotate-hint .rh-btn {
+            background: #e2a447;
+            color: #0b0d10;
+            border: none;
+            border-radius: 4px;
+            padding: 14px 22px;
+            font-family: 'Barlow Condensed', sans-serif;
+            font-weight: 700;
+            font-size: 18px;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            min-height: 48px;
+            cursor: pointer;
+        }
+        #rotate-hint .rh-skip {
+            background: transparent;
+            color: #8b929a;
+            border: 1px solid rgba(212, 185, 130, 0.3);
+            border-radius: 4px;
+            padding: 10px 18px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 12px;
+            min-height: 44px;
+            cursor: pointer;
+        }
+        #rotate-hint.rh-dismissed {
+            display: none !important;
+        }
+        @media (orientation: portrait) and (pointer: coarse) {
+            #rotate-hint { display: flex; }
+        }
     </style>
 </head>
 <body>
     <div id="game-container"></div>
+    <div id="ui-root"></div>
+    <div id="rotate-hint">
+        <div>Rotate to landscape</div>
+        <div class="rh-sub">If Android auto-rotate is off, tap below to force fullscreen landscape.</div>
+        <button type="button" class="rh-btn" id="rh-lock-btn">Enter Fullscreen Landscape</button>
+        <button type="button" class="rh-skip" id="rh-skip-btn">Continue anyway</button>
+    </div>
+    <script>
+        (function () {
+            const hint = document.getElementById('rotate-hint');
+            const lockBtn = document.getElementById('rh-lock-btn');
+            const skipBtn = document.getElementById('rh-skip-btn');
+            if (!hint) return;
+            const syncHint = () => {
+                if (window.innerWidth > window.innerHeight) {
+                    hint.style.display = 'none';
+                } else if (!hint.classList.contains('rh-dismissed')) {
+                    hint.style.display = '';
+                }
+            };
+            window.addEventListener('resize', syncHint);
+            window.addEventListener('orientationchange', () => setTimeout(syncHint, 150));
+            if (window.visualViewport) window.visualViewport.addEventListener('resize', syncHint);
+            if (lockBtn) {
+                lockBtn.addEventListener('click', async () => {
+                    try {
+                        const el = document.documentElement;
+                        if (el.requestFullscreen) await el.requestFullscreen();
+                        else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+                        if (screen.orientation && screen.orientation.lock) {
+                            await screen.orientation.lock('landscape');
+                        }
+                    } catch (e) { /* fallback: dismiss overlay so player isn't trapped */ }
+                    hint.classList.add('rh-dismissed');
+                    setTimeout(syncHint, 200);
+                });
+            }
+            if (skipBtn) {
+                skipBtn.addEventListener('click', () => hint.classList.add('rh-dismissed'));
+            }
+            syncHint();
+        })();
+    </script>
     <script type="module" src="/src/main.js"></script>
 </body>
 </html>

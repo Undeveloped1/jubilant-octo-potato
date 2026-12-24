@@ -785,6 +785,16 @@ const CONFIG = {
                     { x: 100, y: 500 }, { x: 700, y: 500 },
                     { x: 300, y: 300 }, { x: 500, y: 300 }
                 ],
+                props: [
+                    { type: 'sidewalk', x: 400, y: 62, w: 780, h: 58 },
+                    { type: 'sidewalk', x: 400, y: 548, w: 780, h: 44 },
+                    { type: 'store', x: 150, y: 58, variant: 0 },
+                    { type: 'car', x: 625, y: 88, variant: 0 },
+                    { type: 'hedge', x: 78, y: 150, scale: 1.1 }, { type: 'hedge', x: 730, y: 150 },
+                    { type: 'hedge', x: 78, y: 480 }, { type: 'hedge', x: 725, y: 470, scale: 1.15 },
+                    { type: 'streetlamp', x: 95, y: 130 }, { type: 'streetlamp', x: 705, y: 515 },
+                    { type: 'hydrant', x: 270, y: 94 }, { type: 'mailbox', x: 530, y: 88 }
+                ],
                 doorPositions: { north: true, south: true, east: true, west: true }
             },
             {
@@ -804,6 +814,16 @@ const CONFIG = {
                     { x: 600, y: 250 }, { x: 600, y: 350 },
                     { x: 700, y: 300 }
                 ],
+                props: [
+                    { type: 'store', x: 650, y: 64, variant: 1 },
+                    { type: 'sidewalk', x: 640, y: 122, w: 300, h: 36 },
+                    { type: 'hedge', x: 80, y: 80 }, { type: 'hedge', x: 100, y: 520 },
+                    { type: 'dumpster', x: 480, y: 132, scale: 0.9 },
+                    { type: 'barrel', x: 520, y: 158 }, { type: 'barrel', x: 500, y: 470 },
+                    { type: 'car', x: 650, y: 520, variant: 1 },
+                    { type: 'streetlamp', x: 84, y: 300, scale: 0.95 },
+                    { type: 'mailbox', x: 720, y: 172 }
+                ],
                 doorPositions: { north: false, south: false, east: true, west: true }
             },
             {
@@ -822,6 +842,16 @@ const CONFIG = {
                     { x: 350, y: 250 }, { x: 500, y: 350 },
                     { x: 650, y: 200 }, { x: 100, y: 500 },
                     { x: 750, y: 550 }
+                ],
+                props: [
+                    { type: 'store', x: 620, y: 70, variant: 2 },
+                    { type: 'sidewalk', x: 400, y: 145, w: 120, h: 240 },
+                    { type: 'car', x: 160, y: 480, variant: 2 },
+                    { type: 'hedge', x: 80, y: 130 }, { type: 'hedge', x: 730, y: 430 },
+                    { type: 'streetlamp', x: 120, y: 420, scale: 0.95 },
+                    { type: 'streetlamp', x: 690, y: 130, scale: 0.95 },
+                    { type: 'dumpster', x: 520, y: 500, scale: 0.85 },
+                    { type: 'hydrant', x: 300, y: 480 }
                 ],
                 doorPositions: { north: true, south: true, east: true, west: false }
             }
@@ -844,6 +874,13 @@ const CONFIG = {
                     { x: 300, y: 400 }, { x: 500, y: 400 },
                     { x: 100, y: 150 }, { x: 700, y: 150 }
                 ],
+                props: [
+                    { type: 'planter', x: 100, y: 100 }, { type: 'planter', x: 700, y: 100 },
+                    { type: 'apt_bench', x: 400, y: 118 },
+                    { type: 'shelf', x: 90, y: 300 }, { type: 'shelf', x: 710, y: 300 },
+                    { type: 'lamp_indoor', x: 400, y: 62 },
+                    { type: 'planter', x: 100, y: 500 }, { type: 'planter', x: 700, y: 500 }
+                ],
                 doorPositions: { north: true, south: true, east: true, west: true }
             },
             {
@@ -864,6 +901,12 @@ const CONFIG = {
                     { x: 700, y: 250 }, { x: 700, y: 350 },
                     { x: 400, y: 500 }
                 ],
+                props: [
+                    { type: 'apt_bench', x: 100, y: 180 }, { type: 'shelf', x: 120, y: 420 },
+                    { type: 'planter', x: 450, y: 120 }, { type: 'counter', x: 360, y: 520 },
+                    { type: 'lamp_indoor', x: 690, y: 120 }, { type: 'lamp_indoor', x: 690, y: 450 },
+                    { type: 'apt_bench', x: 680, y: 250 }
+                ],
                 doorPositions: { north: true, south: true, east: false, west: false }
             },
             {
@@ -883,6 +926,13 @@ const CONFIG = {
                     { x: 100, y: 100 }, { x: 700, y: 100 },
                     { x: 300, y: 300 }, { x: 500, y: 300 },
                     { x: 400, y: 550 }
+                ],
+                props: [
+                    { type: 'planter', x: 400, y: 82 },
+                    { type: 'apt_bench', x: 300, y: 250 }, { type: 'apt_bench', x: 500, y: 250 },
+                    { type: 'counter', x: 400, y: 520 },
+                    { type: 'lamp_indoor', x: 250, y: 150 }, { type: 'lamp_indoor', x: 550, y: 150 },
+                    { type: 'shelf', x: 100, y: 500 }, { type: 'shelf', x: 700, y: 500 }
                 ],
                 doorPositions: { north: true, south: true, east: true, west: true }
             }
@@ -905,6 +955,14 @@ const CONFIG = {
                     { x: 150, y: 400 }, { x: 650, y: 400 },
                     { x: 400, y: 200 }, { x: 400, y: 400 }
                 ],
+                props: [
+                    { type: 'vent', x: 250, y: 120 }, { type: 'vent', x: 550, y: 120 },
+                    { type: 'vent', x: 250, y: 480 }, { type: 'vent', x: 550, y: 480 },
+                    { type: 'barrel', x: 120, y: 200 }, { type: 'barrel', x: 680, y: 400 },
+                    { type: 'hedge', x: 400, y: 80 }, { type: 'hedge', x: 400, y: 520 },
+                    { type: 'skylight', x: 460, y: 300 },
+                    { type: 'streetlamp', x: 130, y: 130, scale: 0.95 }
+                ],
                 doorPositions: { north: true, south: true, east: true, west: true }
             },
             {
@@ -924,6 +982,12 @@ const CONFIG = {
                     { x: 350, y: 150 }, { x: 450, y: 150 },
                     { x: 200, y: 450 }, { x: 600, y: 450 },
                     { x: 100, y: 300 }, { x: 700, y: 300 }
+                ],
+                props: [
+                    { type: 'vent', x: 100, y: 100 }, { type: 'vent', x: 700, y: 500 },
+                    { type: 'barrel', x: 120, y: 430 }, { type: 'barrel', x: 680, y: 120 },
+                    { type: 'hedge', x: 80, y: 300 }, { type: 'hedge', x: 720, y: 300 },
+                    { type: 'skylight', x: 400, y: 250 }
                 ],
                 doorPositions: { north: true, south: true, east: true, west: true }
             }
@@ -948,6 +1012,12 @@ const CONFIG = {
                     { x: 700, y: 250 }, { x: 700, y: 350 },
                     { x: 350, y: 300 }, { x: 450, y: 300 }
                 ],
+                props: [
+                    { type: 'barrel', x: 100, y: 120 }, { type: 'barrel', x: 700, y: 120 },
+                    { type: 'barrel', x: 100, y: 480 }, { type: 'barrel', x: 700, y: 480 },
+                    { type: 'grate', x: 400, y: 300 },
+                    { type: 'streetlamp', x: 400, y: 88, scale: 0.9 }
+                ],
                 doorPositions: { north: true, south: true, east: true, west: true }
             },
             {
@@ -967,6 +1037,10 @@ const CONFIG = {
                 crateSlots: [
                     { x: 200, y: 200 }, { x: 200, y: 400 },
                     { x: 500, y: 200 }, { x: 500, y: 400 }
+                ],
+                props: [
+                    { type: 'barrel', x: 250, y: 300 }, { type: 'barrel', x: 550, y: 300 },
+                    { type: 'grate', x: 100, y: 300 }, { type: 'grate', x: 700, y: 300 }
                 ],
                 doorPositions: { north: true, south: true, east: false, west: false }
             },
@@ -988,6 +1062,10 @@ const CONFIG = {
                     { x: 300, y: 300 }, { x: 500, y: 300 },
                     { x: 100, y: 150 }, { x: 700, y: 150 },
                     { x: 100, y: 450 }, { x: 700, y: 450 }
+                ],
+                props: [
+                    { type: 'barrel', x: 400, y: 200 }, { type: 'grate', x: 400, y: 300 },
+                    { type: 'lamp_indoor', x: 400, y: 68 }, { type: 'barrel', x: 400, y: 420 }
                 ],
                 doorPositions: { north: true, south: true, east: true, west: true }
             }
@@ -1013,6 +1091,14 @@ const CONFIG = {
                     { x: 100, y: 450 }, { x: 700, y: 450 },
                     { x: 400, y: 500 }
                 ],
+                props: [
+                    { type: 'bed', x: 250, y: 250, scale: 0.95 }, { type: 'bed', x: 550, y: 250, scale: 0.95 },
+                    { type: 'bed', x: 250, y: 470, scale: 0.95 }, { type: 'bed', x: 550, y: 470, scale: 0.95 },
+                    { type: 'counter', x: 400, y: 180 },
+                    { type: 'lamp_indoor', x: 400, y: 66 },
+                    { type: 'lamp_indoor', x: 80, y: 500 }, { type: 'lamp_indoor', x: 720, y: 500 },
+                    { type: 'planter', x: 400, y: 540 }
+                ],
                 doorPositions: { north: true, south: true, east: true, west: true }
             },
             {
@@ -1033,6 +1119,12 @@ const CONFIG = {
                     { x: 150, y: 450 }, { x: 650, y: 450 },
                     { x: 250, y: 200 }, { x: 550, y: 200 },
                     { x: 400, y: 350 }
+                ],
+                props: [
+                    { type: 'bed', x: 200, y: 300, scale: 0.95 }, { type: 'bed', x: 600, y: 300, scale: 0.95 },
+                    { type: 'counter', x: 400, y: 100 },
+                    { type: 'lamp_indoor', x: 400, y: 520 },
+                    { type: 'lamp_indoor', x: 80, y: 100 }, { type: 'lamp_indoor', x: 720, y: 100 }
                 ],
                 doorPositions: { north: false, south: true, east: true, west: true },
                 isBossRoom: true
@@ -1058,6 +1150,15 @@ const CONFIG = {
                     { x: 100, y: 200 }, { x: 700, y: 200 },
                     { x: 400, y: 500 }
                 ],
+                props: [
+                    { type: 'fountain', x: 400, y: 350 },
+                    { type: 'planter', x: 250, y: 150 }, { type: 'planter', x: 550, y: 150 },
+                    { type: 'apt_bench', x: 180, y: 300 }, { type: 'apt_bench', x: 620, y: 300 },
+                    { type: 'store', x: 170, y: 84, variant: 2, scale: 0.85 },
+                    { type: 'store', x: 630, y: 84, variant: 1, scale: 0.85 },
+                    { type: 'lamp_indoor', x: 80, y: 220 }, { type: 'lamp_indoor', x: 720, y: 220 },
+                    { type: 'planter', x: 400, y: 520 }
+                ],
                 doorPositions: { north: true, south: true, east: true, west: true }
             },
             {
@@ -1080,6 +1181,12 @@ const CONFIG = {
                     { x: 250, y: 400 }, { x: 550, y: 400 },
                     { x: 400, y: 150 }, { x: 400, y: 450 }
                 ],
+                props: [
+                    { type: 'shelf', x: 300, y: 180 }, { type: 'shelf', x: 500, y: 180 },
+                    { type: 'shelf', x: 300, y: 420 }, { type: 'shelf', x: 500, y: 420 },
+                    { type: 'counter', x: 400, y: 300 },
+                    { type: 'planter', x: 80, y: 300 }, { type: 'planter', x: 720, y: 300 }
+                ],
                 doorPositions: { north: true, south: true, east: false, west: false }
             },
             {
@@ -1101,6 +1208,15 @@ const CONFIG = {
                     { x: 100, y: 150 }, { x: 700, y: 150 },
                     { x: 150, y: 400 }, { x: 650, y: 400 },
                     { x: 400, y: 550 }
+                ],
+                props: [
+                    { type: 'store', x: 170, y: 72, variant: 0, scale: 0.8 },
+                    { type: 'store', x: 400, y: 72, variant: 1, scale: 0.8 },
+                    { type: 'store', x: 630, y: 72, variant: 2, scale: 0.8 },
+                    { type: 'apt_bench', x: 400, y: 300 },
+                    { type: 'counter', x: 180, y: 330 }, { type: 'counter', x: 620, y: 330 },
+                    { type: 'planter', x: 400, y: 520 },
+                    { type: 'lamp_indoor', x: 80, y: 200 }, { type: 'lamp_indoor', x: 720, y: 200 }
                 ],
                 doorPositions: { north: true, south: true, east: true, west: true }
             }
@@ -1128,6 +1244,14 @@ const CONFIG = {
                     { x: 200, y: 500 }, { x: 600, y: 500 },
                     { x: 400, y: 550 }
                 ],
+                props: [
+                    { type: 'hedge', x: 80, y: 80 }, { type: 'hedge', x: 720, y: 80 },
+                    { type: 'hedge', x: 100, y: 540 }, { type: 'hedge', x: 700, y: 540 },
+                    { type: 'tombstone', x: 300, y: 180 }, { type: 'tombstone', x: 500, y: 170 },
+                    { type: 'tombstone', x: 400, y: 250 },
+                    { type: 'tombstone', x: 200, y: 520 }, { type: 'tombstone', x: 600, y: 520 },
+                    { type: 'streetlamp', x: 400, y: 90, scale: 0.95 }
+                ],
                 doorPositions: { north: true, south: true, east: true, west: true }
             },
             {
@@ -1149,6 +1273,14 @@ const CONFIG = {
                     { x: 150, y: 250 }, { x: 650, y: 250 },
                     { x: 200, y: 500 }, { x: 600, y: 500 },
                     { x: 400, y: 400 }
+                ],
+                props: [
+                    { type: 'church', x: 400, y: 104 },
+                    { type: 'tombstone', x: 250, y: 220 }, { type: 'tombstone', x: 550, y: 220 },
+                    { type: 'tombstone', x: 300, y: 300 }, { type: 'tombstone', x: 500, y: 300 },
+                    { type: 'hedge', x: 80, y: 250 }, { type: 'hedge', x: 720, y: 250 },
+                    { type: 'streetlamp', x: 100, y: 120 }, { type: 'streetlamp', x: 700, y: 120 },
+                    { type: 'hedge', x: 80, y: 500 }, { type: 'hedge', x: 720, y: 500 }
                 ],
                 doorPositions: { north: false, south: true, east: true, west: true },
                 isBossRoom: true,
