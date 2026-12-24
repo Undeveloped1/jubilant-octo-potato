@@ -9,8 +9,8 @@
  *   - daypack_small & flashlight beside the H9 driveway minivan (1490, 2100)
  *   - bat inside H1 (great room)
  *   - headset inside H8 (great room)
- *   - extinguisher inside H1 kitchen (H1 Extinguisher #1 candidate; no fire
- *     extinguishing logic wired in this slice)
+ *   - extinguisher inside H1 kitchen, H3 garage, and H5 kitchen (the only 3
+ *     obtainable fire extinguishers in L01, matching the 3-stage jet-fuel barrier)
  *
  * Run persistence rule (L01 §5): taken state lives on the scene run state and
  * survives overworld <-> interior transitions during the run.
@@ -104,6 +104,42 @@ export const TUTORIAL_PICKUPS = Object.freeze([
             floor: 1,
             roomId: 'kitchen',
             anchor: Object.freeze({ rx: 0.48, ry: 0.80 }),
+        }),
+        pickupRadius: DEFAULT_PICKUP_RADIUS,
+        atlasFrame: 'pickup_extinguisher',
+        displaySize: 34,
+        onPickup: 'collect_extinguisher',
+    }),
+    Object.freeze({
+        id: 'extinguisher_h3',
+        label: 'Fire Extinguisher',
+        itemId: 'fire_extinguisher',
+        category: LOOT_ITEMS.fire_extinguisher.category,
+        kind: 'pickup',
+        placement: Object.freeze({
+            scope: 'interior',
+            houseId: 'H3',
+            floor: 1,
+            roomId: 'garage',
+            anchor: Object.freeze({ rx: 0.60, ry: 0.75 }),
+        }),
+        pickupRadius: DEFAULT_PICKUP_RADIUS,
+        atlasFrame: 'pickup_extinguisher',
+        displaySize: 34,
+        onPickup: 'collect_extinguisher',
+    }),
+    Object.freeze({
+        id: 'extinguisher_h5',
+        label: 'Fire Extinguisher',
+        itemId: 'fire_extinguisher',
+        category: LOOT_ITEMS.fire_extinguisher.category,
+        kind: 'pickup',
+        placement: Object.freeze({
+            scope: 'interior',
+            houseId: 'H5',
+            floor: 1,
+            roomId: 'kitchen',
+            anchor: Object.freeze({ rx: 0.25, ry: 0.75 }),
         }),
         pickupRadius: DEFAULT_PICKUP_RADIUS,
         atlasFrame: 'pickup_extinguisher',

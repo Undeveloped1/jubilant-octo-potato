@@ -83,6 +83,25 @@ import {
     getPickupById,
 } from './tutorialPickups.js';
 import { createNoisePulse, stepNoisePulses, noisePulseRadius } from './noisePulses.js';
+import {
+    createFireBarrierState,
+    extinguishStage,
+    isBarrierCleared,
+    remainingStages,
+    clearedStageCount,
+    getActiveFireStages,
+    getClearedFireStages,
+    countCarriedExtinguishers,
+    consumeExtinguisher,
+    findNearbyFireStage,
+    fireStagePromptTarget,
+    findNearbyExitGate,
+    exitGatePromptTarget,
+    applyFireBarrierToOverworld,
+    createSmokePlume,
+    stepSmokePlumes,
+    smokePlumeProgress,
+} from './fireBarrier.js';
 import { createLootDrawer, containerInteractVerb, markContainerOpened } from '../ui/lootDrawer.js';
 
 /* ------------------------------------------------------------------------- *\
@@ -163,7 +182,9 @@ export class SuburbsScene extends Phaser.Scene {
         this.cameras.main.setBackgroundColor('#141b29');
 
         /* ---------- geometry ---------- */
-        this.overworldGeom = buildOverworldGeometry();
+        this._baseOverworldGeom = buildOverworldGeometry();
+        this.fireBarrierState = createFireBarrierState(CRASH_SITE.fireBarrier.stages);
+        this.overworldGeom = applyFireBarrierToOverworld(this._baseOverworldGeom, this.fireBarrierState);
         this._floorGeomCache = new Map();
         this._populationCache = new Map();
         this._collisionGeomCache = new Map();
@@ -179,6 +200,7 @@ export class SuburbsScene extends Phaser.Scene {
         this.camPos = { x: this.pos.x, y: this.pos.y };
         this.transitioning = false;
         this.paused = false;
+        this.completed = false;
         this._snapCamera = true;
         this._lastPrompt = '';
         this._clock = 0;
@@ -186,9 +208,11 @@ export class SuburbsScene extends Phaser.Scene {
         this._lastPerfMs = -999;
         this._visionCache = { mode: null, x: NaN, y: NaN, angle: NaN, outerPts: null, innerPts: null };
         this.noisePulses = [];
+        this.smokePlumes = [];
         this.collectedLoot = [];
         this.pickupState = createPickupState();
         this._lastLoadoutKey = '';
+        this._crashSiteLabel = null;
 
         /* ---------- render layers ---------- */
         this.worldGfx = this.add.graphics().setDepth(0);
@@ -217,6 +241,8 @@ export class SuburbsScene extends Phaser.Scene {
             onMenu: () => this._setPaused(true),
             onResume: () => this._setPaused(false),
             onPauseMenu: () => this._goMainMenu(),
+            onCompleteMenu: () => this._goMainMenu(),
+            onCompleteExplore: () => this._setComplete(false),
         });
 
         /* ---------- search / loot bottom-sheet drawer ---------- */
@@ -308,6 +334,8 @@ export class SuburbsScene extends Phaser.Scene {
         this._containerSprites && this._containerSprites.clear();
         this._doorSprites && this._doorSprites.clear();
         this.noisePulses = [];
+        this.smokePlumes = [];
+        this._crashSiteLabel = null;
         if (this.labelLayer) {
             this.labelLayer.removeAll(true);
         }
@@ -389,13 +417,14 @@ export class SuburbsScene extends Phaser.Scene {
         if (!this.inputController) return;
         const frame = this.inputController.update();
 
-        // Pause toggle (Esc / PAUSE pill) — Esc/PAUSE closes the loot sheet first.
+        // Pause toggle (Esc / PAUSE pill) — Esc/PAUSE closes loot sheet or end-card first.
         if (frame.pause) {
             if (this.lootDrawer && this.lootDrawer.isOpen()) this._closeLootDrawer();
+            else if (this.completed) this._setComplete(false);
             else this._setPaused(!this.paused);
         }
         const lootOpen = !!(this.lootDrawer && this.lootDrawer.isOpen());
-        if (this.paused) {
+        if (this.paused || this.completed) {
             this._updateHud();
             return;
         }
@@ -442,10 +471,10 @@ export class SuburbsScene extends Phaser.Scene {
             this._handleInteract();
         }
 
-        // --- PACK pill / Tab ---
-        if (frame.toggleInventory && this.hud) {
+        // --- PACK pill / Tab (silent until daypack is picked up, per L01 §4) ---
+        if (frame.toggleInventory && this.hud && hudLoadout(this.pickupState).hasPack) {
             const n = this.collectedLoot.length;
-            this.hud.toast(!hudLoadout(this.pickupState).hasPack ? 'POCKETS ONLY — FIND A DAYPACK' : (n ? `PACK — ${n} ITEM${n === 1 ? '' : 'S'} COLLECTED` : 'PACK — empty'), 'info');
+            this.hud.toast(n ? `PACK — ${n} ITEM${n === 1 ? '' : 'S'} COLLECTED` : 'PACK — empty', 'info');
         }
 
         this._updateCamera(dt);
@@ -570,6 +599,27 @@ export class SuburbsScene extends Phaser.Scene {
                 target: pickupPromptTarget(pickupHit.pickup),
             };
         }
+        const carriedExt = countCarriedExtinguishers(this.collectedLoot);
+        if (carriedExt > 0) {
+            const fireHit = findNearbyFireStage(this.fireBarrierState, this.pos.x, this.pos.y);
+            if (fireHit && (!best || fireHit.dist < best.dist)) {
+                best = {
+                    type: 'fire',
+                    item: fireHit,
+                    dist: fireHit.dist,
+                    target: fireStagePromptTarget(fireHit, carriedExt),
+                };
+            }
+        }
+        const exitHit = findNearbyExitGate(this.fireBarrierState, this.pos.x, this.pos.y);
+        if (exitHit && (!best || exitHit.dist < best.dist)) {
+            best = {
+                type: 'exit',
+                item: exitHit,
+                dist: exitHit.dist,
+                target: exitGatePromptTarget(exitHit),
+            };
+        }
         return best;
     }
 
@@ -642,7 +692,7 @@ export class SuburbsScene extends Phaser.Scene {
 
     _syncInteractPrompt() {
         if (!this.interactPrompt) return;
-        if (this.paused || this.transitioning || (this.lootDrawer && this.lootDrawer.isOpen())) {
+        if (this.paused || this.completed || this.transitioning || (this.lootDrawer && this.lootDrawer.isOpen())) {
             this.interactPrompt.hide();
             return;
         }
@@ -654,6 +704,8 @@ export class SuburbsScene extends Phaser.Scene {
             const hit = this._findOverworldInteractable();
             if (!hit) return;
             if (hit.type === 'pickup') this._interactPickup(hit.item);
+            else if (hit.type === 'fire') this._interactFireStage(hit.item);
+            else if (hit.type === 'exit') this._interactZoneExit();
             else if (hit.type === 'portal') this._enterHouse(hit.item.house, hit.item.exit);
             return;
         }
@@ -677,6 +729,54 @@ export class SuburbsScene extends Phaser.Scene {
         } else if (p.kind === 'exterior') {
             this._exitHouse(p.exit);
         }
+    }
+
+    /** Consume one extinguisher to clear a jet-fuel fire stage. */
+    _interactFireStage(fireHit) {
+        if (!fireHit) return;
+        const res = consumeExtinguisher(this.collectedLoot);
+        if (!res.consumed) return;
+        this.collectedLoot = res.nextLoot;
+        this.fireBarrierState = extinguishStage(this.fireBarrierState, fireHit.stageIndex);
+        this.overworldGeom = applyFireBarrierToOverworld(this._baseOverworldGeom, this.fireBarrierState);
+        if (this.mode === 'overworld') {
+            this.geom = this.overworldGeom;
+            this._visionCache.mode = null;
+            this._visionCache.outerPts = null;
+        }
+        this.smokePlumes.push(createSmokePlume({
+            x: fireHit.x,
+            y: fireHit.y,
+            now: this._clock * 1000,
+        }));
+        this._lastFxDrawMs = -999;
+        this._updateCrashSiteLabel();
+        if (this.hud) {
+            if (isBarrierCleared(this.fireBarrierState)) {
+                this.hud.toast('FIRE BARRIER CLEARED — ROAD TO ZONE 2 OPEN', 'info');
+            } else {
+                const cleared = clearedStageCount(this.fireBarrierState);
+                const total = this.fireBarrierState.stages.length;
+                this.hud.toast(`FIRE STAGE ${cleared}/${total} EXTINGUISHED`, 'info');
+            }
+        }
+        this._lastPrompt = '';
+        this._updateHud();
+    }
+
+    /** Trigger the Zone 2 end-card once the south fire barrier is 3/3 cleared. */
+    _interactZoneExit() {
+        if (!isBarrierCleared(this.fireBarrierState)) return;
+        if (this.hud) this.hud.toast('LEAVING CUL-DE-SAC — ZONE 2: MAIN ROAD', 'info');
+        this._setComplete(true);
+    }
+
+    _setComplete(show) {
+        this.completed = !!show;
+        if (this.inputController) this.inputController.setTouchMove(0, 0);
+        if (this.hud && this.hud.setComplete) this.hud.setComplete(this.completed);
+        this._lastPrompt = '';
+        this._updateHud();
     }
 
     /** Consume a ground pickup, update run state, push to collectedLoot, refresh HUD. */
@@ -930,11 +1030,19 @@ export class SuburbsScene extends Phaser.Scene {
         if (this.mode === 'overworld') {
             const near = findNearbyOverworldPortal(this.pos.x, this.pos.y);
             const nearPickup = !near ? findNearbyPickup(this._pickupContext(), this.pos.x, this.pos.y, this.pickupState) : null;
+            const nearExit = !near && !nearPickup ? findNearbyExitGate(this.fireBarrierState, this.pos.x, this.pos.y) : null;
+            const nearFire = !near && !nearPickup && !nearExit && countCarriedExtinguishers(this.collectedLoot) > 0
+                ? findNearbyFireStage(this.fireBarrierState, this.pos.x, this.pos.y)
+                : null;
             const sub = near
                 ? `${near.house} · ${near.exit.toUpperCase()} DOOR · ${near.template.toUpperCase()}`
                 : (nearPickup
                     ? `OVERWORLD · ${nearPickup.pickup.label.toUpperCase()}`
-                    : 'OVERWORLD · START X · NO ENEMIES · LOOT INSIDE HOUSES');
+                    : (nearExit
+                        ? 'SOUTH EXIT · ROAD TO ZONE 2 OPEN'
+                        : (nearFire
+                            ? 'PLANE CRASH · JET-FUEL FIRE'
+                            : 'OVERWORLD · START X · NO ENEMIES · LOOT INSIDE HOUSES')));
             this.hud.update({ title: 'SUBURBS CUL-DE-SAC', sub });
         } else {
             const room = roomAtPixel(this.geom, this.pos.x, this.pos.y);
@@ -1069,12 +1177,25 @@ export class SuburbsScene extends Phaser.Scene {
     }
 
     _drawCrashSiteLabelsOnly() {
-        this._addLabel(CRASH_SITE.center.x, CRASH_SITE.center.y + 42, 'PLANE CRASH · JET-FUEL FIRE', {
-            size: 11,
-            color: '#ff9a4a',
-            alpha: 0.9,
-            bold: true,
-        });
+        const cleared = isBarrierCleared(this.fireBarrierState);
+        this._crashSiteLabel = this._addLabel(
+            CRASH_SITE.center.x,
+            CRASH_SITE.center.y + 42,
+            cleared ? 'MAIN ROAD · PATH TO ZONE 2 CLEAR' : 'PLANE CRASH · JET-FUEL FIRE',
+            {
+                size: 11,
+                color: cleared ? '#e8a245' : '#ff9a4a',
+                alpha: 0.9,
+                bold: true,
+            }
+        );
+    }
+
+    _updateCrashSiteLabel() {
+        if (!this._crashSiteLabel) return;
+        const cleared = isBarrierCleared(this.fireBarrierState);
+        this._crashSiteLabel.setText(cleared ? 'MAIN ROAD · PATH TO ZONE 2 CLEAR' : 'PLANE CRASH · JET-FUEL FIRE');
+        this._crashSiteLabel.setColor(cleared ? '#e8a245' : '#ff9a4a');
     }
 
     _drawHouseLabelsOnly() {
@@ -1279,12 +1400,18 @@ export class SuburbsScene extends Phaser.Scene {
             g.fillPoints(pts, true);
         }
 
-        this._addLabel(c.center.x, c.center.y - 96, 'PLANE CRASH · JET-FUEL FIRE', {
-            size: 12,
-            color: '#ff9a4d',
-            alpha: 0.85,
-            bold: true,
-        });
+        const cleared = isBarrierCleared(this.fireBarrierState);
+        this._crashSiteLabel = this._addLabel(
+            c.center.x,
+            c.center.y - 96,
+            cleared ? 'MAIN ROAD · PATH TO ZONE 2 CLEAR' : 'PLANE CRASH · JET-FUEL FIRE',
+            {
+                size: 12,
+                color: cleared ? '#e8a245' : '#ff9a4d',
+                alpha: 0.85,
+                bold: true,
+            }
+        );
     }
 
     _drawHouses(g) {
@@ -1997,30 +2124,67 @@ export class SuburbsScene extends Phaser.Scene {
                     fx.fillCircle(pool.x, pool.y, 26);
                 }
             }
-            // --- jet-fuel flames on the crash fuselage (flicker)
-            const fus = CRASH_SITE.fuselage;
-            for (let i = 0; i < 7; i++) {
-                const fx0 = fus.x - 160 + i * 52;
-                const ph = time * 0.011 + i * 1.7;
-                const h = 26 + 18 * Math.abs(Math.sin(ph)) + 8 * Math.sin(ph * 2.3);
-                const w = 15 + 5 * Math.sin(ph * 1.9);
-                fx.fillStyle(PAL.fire, 0.55 + 0.2 * Math.sin(ph * 3.1));
-                fx.fillTriangle(fx0 - w, fus.y + 8, fx0 + w, fus.y + 8, fx0 + Math.sin(ph) * 6, fus.y - h);
-                fx.fillStyle(PAL.amberHot, 0.75);
-                fx.fillTriangle(fx0 - w * 0.45, fus.y + 8, fx0 + w * 0.45, fus.y + 8, fx0 + Math.sin(ph) * 3, fus.y - h * 0.55);
+            // --- jet-fuel flames on un-cleared barrier stages only (flicker)
+            const activeStages = getActiveFireStages(this.fireBarrierState);
+            const clearedStages = getClearedFireStages(this.fireBarrierState);
+            const totalStages = this.fireBarrierState.stages.length || 3;
+            const remaining = remainingStages(this.fireBarrierState);
+
+            for (const st of clearedStages) {
+                fx.fillStyle(0x11151e, 0.45);
+                fx.fillCircle(st.x, st.y, st.radius * 0.65);
+                fx.lineStyle(2, 0x7d8796, 0.18);
+                fx.strokeCircle(st.x, st.y, st.radius * 0.5);
             }
-            // fire-barrier stages glow (3-stage barrier across the exit circle)
-            for (const st of CRASH_SITE.fireBarrier.stages) {
+
+            for (const st of activeStages) {
                 const pulse = 0.75 + 0.25 * Math.sin(time * 0.009 + st.index);
                 fx.fillStyle(0xff7a2a, 0.16 * pulse);
                 fx.fillCircle(st.x, st.y, st.radius);
                 fx.fillStyle(0xffb347, 0.22 * pulse);
                 fx.fillCircle(st.x, st.y, st.radius * 0.5);
+                for (let j = -1; j <= 1; j++) {
+                    const fx0 = st.x + j * 30;
+                    const ph = time * 0.011 + st.index * 2.1 + (j + 1) * 1.4;
+                    const h = 24 + 16 * Math.abs(Math.sin(ph)) + 6 * Math.sin(ph * 2.3);
+                    const w = 14 + 4 * Math.sin(ph * 1.9);
+                    fx.fillStyle(PAL.fire, 0.58 + 0.2 * Math.sin(ph * 3.1));
+                    fx.fillTriangle(fx0 - w, st.y + 8, fx0 + w, st.y + 8, fx0 + Math.sin(ph) * 5, st.y - h);
+                    fx.fillStyle(PAL.amberHot, 0.78);
+                    fx.fillTriangle(fx0 - w * 0.45, st.y + 8, fx0 + w * 0.45, st.y + 8, fx0 + Math.sin(ph) * 3, st.y - h * 0.55);
+                }
             }
-            // ambient crash glow
-            const glow = 0.88 + 0.12 * Math.sin(time * 0.004);
-            fx.fillStyle(0xff7a2a, 0.05 * glow);
-            fx.fillCircle(CRASH_SITE.center.x, CRASH_SITE.center.y, 340);
+
+            // ambient crash glow scaled by remaining fire stages
+            if (remaining > 0) {
+                const glow = 0.88 + 0.12 * Math.sin(time * 0.004);
+                fx.fillStyle(0xff7a2a, 0.05 * glow * (remaining / totalStages));
+                fx.fillCircle(CRASH_SITE.center.x, CRASH_SITE.center.y, 340);
+            }
+
+            // open exit beacon once all 3 fire stages are extinguished
+            if (isBarrierCleared(this.fireBarrierState)) {
+                const exitR = 74 + 6 * Math.sin(time * 0.006);
+                fx.lineStyle(3, PAL.amber, 0.72);
+                fx.strokeCircle(CRASH_SITE.exitCircle.x, CRASH_SITE.exitCircle.y, exitR);
+                fx.fillStyle(PAL.amber, 0.08);
+                fx.fillCircle(CRASH_SITE.exitCircle.x, CRASH_SITE.exitCircle.y, exitR);
+            }
+
+            // CO2 extinguish hiss ring + smoke plume burst
+            const nowMs = this._clock * 1000;
+            const activePlumes = stepSmokePlumes(this.smokePlumes, nowMs);
+            for (const plume of activePlumes) {
+                const { r, alpha } = smokePlumeProgress(plume, nowMs);
+                fx.lineStyle(3, 0xd9e4ec, 0.68 * alpha);
+                fx.strokeCircle(plume.x, plume.y, r);
+                fx.fillStyle(0xc8d2dc, 0.30 * alpha);
+                fx.fillCircle(plume.x - r * 0.25, plume.y - r * 0.12, r * 0.42);
+                fx.fillStyle(0x9aa4b2, 0.26 * alpha);
+                fx.fillCircle(plume.x + r * 0.24, plume.y - r * 0.18, r * 0.36);
+                fx.fillStyle(0xc8d2dc, 0.22 * alpha);
+                fx.fillCircle(plume.x, plume.y + r * 0.15, r * 0.34);
+            }
 
             // switched-on starter flashlight amber beam breadcrumb beside H9 minivan
             if (!isPickupTaken(this.pickupState, 'flashlight')) {

@@ -42,6 +42,17 @@ export function createSuburbsHud(opts = {}) {
                 </div>
             </div>
         </div>
+        <div class="sh-pause" data-ref="complete" hidden>
+            <div class="sh-pause-card">
+                <span class="sh-kicker">LEVEL 01 · CUL-DE-SAC CLEARED</span>
+                <h2>ROAD TO ZONE 2 OPEN</h2>
+                <p>Jet-fuel fire barrier extinguished (3/3). Zone 2 — Main Road is not built yet.</p>
+                <div class="sh-pause-actions">
+                    <button type="button" class="sh-btn sh-btn--primary" data-ref="completeMenu">MAIN MENU</button>
+                    <button type="button" class="sh-btn" data-ref="completeExplore">KEEP EXPLORING</button>
+                </div>
+            </div>
+        </div>
     `;
     mount.appendChild(el);
 
@@ -53,10 +64,12 @@ export function createSuburbsHud(opts = {}) {
         perf: el.querySelector('[data-ref="perf"]'),
         toast: el.querySelector('[data-ref="toast"]'),
         pause: el.querySelector('[data-ref="pause"]'),
+        complete: el.querySelector('[data-ref="complete"]'),
     };
 
     let _toastTimer = null;
     let _lastKey = '';
+    let _completeVisible = false;
 
     const onClick = (e) => {
         const btn = e.target.closest('[data-ref]');
@@ -69,6 +82,12 @@ export function createSuburbsHud(opts = {}) {
             else if (typeof opts.onMenu === 'function') opts.onMenu();
         } else if (ref === 'resume') {
             if (typeof opts.onResume === 'function') opts.onResume();
+        } else if (ref === 'completeMenu') {
+            if (typeof opts.onCompleteMenu === 'function') opts.onCompleteMenu();
+            else if (typeof opts.onPauseMenu === 'function') opts.onPauseMenu();
+            else if (typeof opts.onMenu === 'function') opts.onMenu();
+        } else if (ref === 'completeExplore') {
+            if (typeof opts.onCompleteExplore === 'function') opts.onCompleteExplore();
         }
     };
     el.addEventListener('click', onClick);
@@ -106,6 +125,14 @@ export function createSuburbsHud(opts = {}) {
         else refs.pause.setAttribute('hidden', '');
     }
 
+    function setComplete(show) {
+        const next = !!show;
+        if (!refs.complete || next === _completeVisible) return;
+        _completeVisible = next;
+        if (next) refs.complete.removeAttribute('hidden');
+        else refs.complete.setAttribute('hidden', '');
+    }
+
     function setPerf(text) {
         if (refs.perf && refs.perf.textContent !== text) {
             refs.perf.textContent = text || '';
@@ -117,6 +144,7 @@ export function createSuburbsHud(opts = {}) {
         update,
         toast,
         setPaused,
+        setComplete,
         setPerf,
         destroy() {
             el.removeEventListener('click', onClick);

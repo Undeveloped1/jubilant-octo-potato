@@ -27,6 +27,7 @@ export const INTERACT_VERBS = Object.freeze({
     body: 'LOOT',
     pickup: 'PICK UP',
     switch: 'USE',
+    extinguish: 'EXTINGUISH',
 });
 
 const KIND_ALIASES = Object.freeze({
@@ -99,6 +100,10 @@ export function resolveInteractPrompt(target) {
             break;
         case 'switch':
             verb = INTERACT_VERBS.switch;
+            break;
+        case 'extinguish':
+        case 'fire':
+            verb = INTERACT_VERBS.extinguish;
             break;
         default:
             verb = null;

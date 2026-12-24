@@ -121,7 +121,7 @@ describe('Interact prompt verb mapping', () => {
             .toMatchObject({ verb: 'GO DOWNSTAIRS', label: '', text: 'GO DOWNSTAIRS' });
     });
 
-    it('maps container -> SEARCH, body -> LOOT, switch -> USE, pickup -> PICK UP', () => {
+    it('maps container -> SEARCH, body -> LOOT, switch -> USE, pickup -> PICK UP, extinguish -> EXTINGUISH', () => {
         expect(resolveInteractPrompt({ kind: 'container', label: 'CABINET' }).text)
             .toBe('SEARCH · CABINET');
         expect(resolveInteractPrompt({ kind: 'body', label: 'BODY' }).text)
@@ -130,6 +130,10 @@ describe('Interact prompt verb mapping', () => {
             .toBe('USE · SWITCH');
         expect(resolveInteractPrompt({ kind: 'pickup', label: 'ITEM' }).text)
             .toBe('PICK UP · ITEM');
+        expect(resolveInteractPrompt({ kind: 'extinguish', label: 'JET-FUEL FIRE' }).text)
+            .toBe('EXTINGUISH · JET-FUEL FIRE');
+        expect(resolveInteractPrompt({ kind: 'fire', label: 'JET-FUEL FIRE' }).text)
+            .toBe('EXTINGUISH · JET-FUEL FIRE');
     });
 
     it('maps exits to EXIT and accepts aliases', () => {
@@ -161,6 +165,7 @@ describe('Interact prompt verb mapping', () => {
             body: 'LOOT',
             pickup: 'PICK UP',
             switch: 'USE',
+            extinguish: 'EXTINGUISH',
         });
     });
 });

@@ -227,7 +227,7 @@ export const LOOT_POOLS = Object.freeze({
     ),
     garage_toolchest: pool(
         ['claw_hammer', 3], ['crowbar', 2], ['machete', 1], ['baseball_bat', 2], ['screwdriver', 2], ['duct_tape', 2],
-        ['work_gloves', 2], ['fire_extinguisher', 2], ['scrap', 2, 1, 2], ['spare_keys', 1]
+        ['work_gloves', 2], ['scrap', 2, 1, 2], ['spare_keys', 1]
     ),
     garage_trunk: pool(
         ['camping_gear', 3], ['gym_bag', 2], ['duct_tape', 2], ['flashlight', 2], ['batteries', 2, 1, 2], ['spare_keys', 1],
@@ -401,7 +401,7 @@ export const CONTAINER_DEFS = Object.freeze({
     car_cabin: Object.freeze({ label: 'Car Cabin', verb: 'BREAK IN', size: [2.6, 2.4], sprite: 'carcabin', lootPool: 'garage_cabin', rolls: 2, solid: false, blocksSight: false, anchor: 'car', zone: 'cabin', noiseRadius: NOISE_RADIUS.carCabinBreakIn, style: cStyle(0x2f4250, 0xc9a24a, 0xd9d2c0) }),
     cubby_bench: Object.freeze({ label: 'Cubby Bench', size: [1.8, 2.0], sprite: 'bench', lootPool: 'mudroom_cubby', rolls: 2, solid: true, blocksSight: false, style: cStyle(0x5a4636, 0x2e2418, 0x8a6d4f) }),
     coat_rack: Object.freeze({ label: 'Coat Rack', size: [1.8, 1.2], sprite: 'coatrack', lootPool: 'mudroom_coatrack', rolls: 1, solid: true, blocksSight: false, style: cStyle(0x4a3b30, 0x241a12, 0x8a6d4f) }),
-    under_sink: Object.freeze({ label: 'Under Sink', size: [2.4, 2.2], sprite: 'sink', lootPool: 'kitchen_sink', rolls: 2, solid: true, blocksSight: false, guaranteed: Object.freeze(['fire_extinguisher']), style: cStyle(0x8a7a66, 0x4a3e32, 0xb8503a) }),
+    under_sink: Object.freeze({ label: 'Under Sink', size: [2.4, 2.2], sprite: 'sink', lootPool: 'kitchen_sink', rolls: 2, solid: true, blocksSight: false, style: cStyle(0x8a7a66, 0x4a3e32, 0xb8503a) }),
     fridge: Object.freeze({ label: 'Fridge', size: [2.2, 2.9], sprite: 'fridge', lootPool: 'kitchen_fridge', rolls: 2, solid: true, blocksSight: true, style: cStyle(0xb8c2c4, 0x5d6c70, 0x7d8f93) }),
     pantry_cabinets: Object.freeze({ label: 'Pantry / Cabinets', size: [1.3, 2.0], sprite: 'cabinet', lootPool: 'kitchen_cabinets', rolls: 2, solid: true, blocksSight: false, style: cStyle(0x7a6a56, 0x3e3428, 0xb8a88e) }),
     knife_block: Object.freeze({ label: 'Knife Block', size: [1.4, 1.4], sprite: 'knifeblock', lootPool: 'kitchen_knifeblock', rolls: 1, solid: true, blocksSight: false, style: cStyle(0x4a3526, 0x22160c, 0xd0d0d0) }),

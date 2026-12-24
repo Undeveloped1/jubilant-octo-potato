@@ -142,11 +142,11 @@ function makeTouchDoc() {
 }
 
 describe('tutorialPickups data validity & atlas coverage', () => {
-    it('defines exactly the 5 L01 starter pickups with unique IDs and valid fields', () => {
-        expect(TUTORIAL_PICKUPS).toHaveLength(5);
+    it('defines exactly the 7 L01 starter pickups with unique IDs and valid fields', () => {
+        expect(TUTORIAL_PICKUPS).toHaveLength(7);
         const ids = TUTORIAL_PICKUPS.map((p) => p.id);
-        expect(new Set(ids).size).toBe(5);
-        expect(ids).toEqual(['daypack_small', 'flashlight', 'bat', 'headset', 'extinguisher']);
+        expect(new Set(ids).size).toBe(7);
+        expect(ids).toEqual(['daypack_small', 'flashlight', 'bat', 'headset', 'extinguisher', 'extinguisher_h3', 'extinguisher_h5']);
 
         for (const p of TUTORIAL_PICKUPS) {
             expect(p.label).toBeTruthy();
@@ -208,10 +208,12 @@ describe('tutorialPickups placement & walkability', () => {
         expect(separation).toBeGreaterThanOrEqual(20);
     });
 
-    it('places bat (H1), extinguisher (H1 kitchen), and headset (H8) on walkable populated floor space', () => {
+    it('places bat (H1), extinguishers (H1 kitchen, H3 garage, H5 kitchen), and headset (H8) on walkable populated floor space', () => {
         const checks = [
             { id: 'bat', houseId: 'H1', floor: 1, roomId: 'great-room' },
             { id: 'extinguisher', houseId: 'H1', floor: 1, roomId: 'kitchen' },
+            { id: 'extinguisher_h3', houseId: 'H3', floor: 1, roomId: 'garage' },
+            { id: 'extinguisher_h5', houseId: 'H5', floor: 1, roomId: 'kitchen' },
             { id: 'headset', houseId: 'H8', floor: 1, roomId: 'great-room' },
         ];
         for (const chk of checks) {
@@ -261,6 +263,8 @@ describe('tutorialPickups state transitions, persistence & hudLoadout', () => {
         let state = createPickupState();
         expect(pickupsForContext({ mode: 'overworld' }, state).map((p) => p.id)).toEqual(['daypack_small', 'flashlight']);
         expect(pickupsForContext({ mode: 'interior', houseId: 'H1', floorNumber: 1 }, state).map((p) => p.id)).toEqual(['bat', 'extinguisher']);
+        expect(pickupsForContext({ mode: 'interior', houseId: 'H3', floorNumber: 1 }, state).map((p) => p.id)).toEqual(['extinguisher_h3']);
+        expect(pickupsForContext({ mode: 'interior', houseId: 'H5', floorNumber: 1 }, state).map((p) => p.id)).toEqual(['extinguisher_h5']);
         expect(pickupsForContext({ mode: 'interior', houseId: 'H8', floorNumber: 1 }, state).map((p) => p.id)).toEqual(['headset']);
         expect(pickupsForContext({ mode: 'interior', houseId: 'H8', floorNumber: 2 }, state)).toEqual([]);
 
@@ -340,7 +344,36 @@ describe('tutorialPickups proximity, prompts & collectedLoot conversion', () => 
             .toBe('PICK UP · TACTICAL HEADSET');
         expect(resolveInteractPrompt(pickupPromptTarget(getPickupById('extinguisher'))).text)
             .toBe('PICK UP · FIRE EXTINGUISHER');
+        expect(resolveInteractPrompt(pickupPromptTarget(getPickupById('extinguisher_h3'))).text)
+            .toBe('PICK UP · FIRE EXTINGUISHER');
+        expect(resolveInteractPrompt(pickupPromptTarget(getPickupById('extinguisher_h5'))).text)
+            .toBe('PICK UP · FIRE EXTINGUISHER');
         expect(pickupPromptTarget(null)).toBeNull();
+    });
+
+    it('keeps exactly 3 fire_extinguisher ground pickups and 0 container extinguishers across all 9 houses', () => {
+        const groundExts = TUTORIAL_PICKUPS.filter((p) => p.itemId === 'fire_extinguisher');
+        expect(groundExts).toHaveLength(3);
+        expect(groundExts.map((p) => `${p.placement.houseId}:${p.placement.roomId}`)).toEqual([
+            'H1:kitchen',
+            'H3:garage',
+            'H5:kitchen',
+        ]);
+
+        const containerExts = [];
+        for (const house of HOUSES) {
+            const plan = getFloorPlan(house.template, house.mirrored);
+            for (let f = 1; f <= plan.floorCount; f++) {
+                const baseGeom = buildFloorGeometry(plan, f, INTERIOR_SCALE);
+                const pop = populateHouseFloor(house, baseGeom, f);
+                for (const c of pop.containers) {
+                    if (c.loot && Array.isArray(c.loot.items) && c.loot.items.some((it) => it.id === 'fire_extinguisher')) {
+                        containerExts.push(`${house.id}:F${f}:${c.id}`);
+                    }
+                }
+            }
+        }
+        expect(containerExts).toEqual([]);
     });
 
     it('converts a pickup into the collectedLoot entry shape', () => {

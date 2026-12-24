@@ -216,7 +216,7 @@ describe('Room archetypes — definitions', () => {
         expect(CONTAINER_DEFS.bedroom_safe.noiseRadius).toBe(300);
         expect(NOISE_RADIUS.crackSafe).toBe(300);
         expect(NOISE_RADIUS.forceLockedDoor).toBe(520);
-        expect(CONTAINER_DEFS.under_sink.guaranteed).toContain('fire_extinguisher');
+        expect(CONTAINER_DEFS.under_sink.guaranteed).toBeUndefined();
         expect(CONTAINER_DEFS.bookshelf.lootPool).toBe('living_bookshelf');
         expect(CONTAINER_DEFS.med_cabinet.lootPool).toBe('bath_med');
         expect(CONTAINER_DEFS.toy_chest.lootPool).toBe('kids_toychest');
@@ -403,22 +403,22 @@ describe('H1 (integrity_1250) population', () => {
         const allIn = (roomId) => containersInRoom(h1Pop, roomId);
         const yieldsAny = (containers, ids) => ids.some((id) => containers.some((c) => containerCanYield(c, id)));
 
-        // Garage: tools / melee / extinguisher / camping gear
+        // Garage: tools / melee / camping gear (fire_extinguisher lives as 3 physical L01 pickups)
         const garage = allIn('garage');
-        expect(yieldsAny(garage, ['fire_extinguisher'])).toBe(true);
+        expect(yieldsAny(garage, ['fire_extinguisher'])).toBe(false);
         expect(yieldsAny(garage, ['claw_hammer', 'crowbar', 'machete', 'baseball_bat'])).toBe(true);
         expect(yieldsAny(garage, ['camping_gear', 'duct_tape', 'work_gloves', 'extension_cord'])).toBe(true);
         expect(yieldsAny(garage, ['spare_keys', 'car_keys'])).toBe(true);
 
-        // Kitchen: knives / rolling pin / food / water / extinguisher
+        // Kitchen: knives / rolling pin / food / water (no container extinguisher — physical pickups only)
         const kitchen = allIn('kitchen');
         expect(yieldsAny(kitchen, ['kitchen_knife'])).toBe(true);
         expect(yieldsAny(kitchen, ['rolling_pin'])).toBe(true);
         expect(yieldsAny(kitchen, ['canned_food'])).toBe(true);
         expect(yieldsAny(kitchen, ['bottled_water'])).toBe(true);
-        expect(yieldsAny(kitchen, ['fire_extinguisher'])).toBe(true);
+        expect(yieldsAny(kitchen, ['fire_extinguisher'])).toBe(false);
         const sink = kitchen.find((c) => c.key === 'under_sink');
-        expect(sink.loot.items.some((it) => it.id === 'fire_extinguisher')).toBe(true);
+        expect(sink.loot.items.some((it) => it.id === 'fire_extinguisher')).toBe(false);
 
         // Bath: meds
         const bath = allIn('bath');
