@@ -97,11 +97,21 @@ for (const def of Object.values(CONTAINER_DEFS)) {
 /** Unique container sprite keys in CONTAINER_DEFS declaration order. */
 export const CONTAINER_SPRITES = Object.freeze(Object.keys(STYLE_BY_SPRITE));
 
+/** Ground-pickup prop sprite keys (L01 tutorial gear breadcrumbs). */
+export const PICKUP_SPRITES = Object.freeze([
+    'pickup_daypack',
+    'pickup_flashlight',
+    'pickup_bat',
+    'pickup_headset',
+    'pickup_extinguisher',
+]);
+
 /* ------------------------------------------------------------------------- *
  * Frame definitions + deterministic shelf packing
  * ------------------------------------------------------------------------- */
 
 const CONTAINER_CELL = 48;
+const PICKUP_CELL = 48;
 const DOOR_W = 64;
 const DOOR_H = 16;
 const ATLAS_WIDTH = 420;
@@ -118,6 +128,9 @@ function frameDefs() {
     defs.push({ name: 'door_closed', w: DOOR_W, h: DOOR_H, kind: 'door', state: 'closed' });
     defs.push({ name: 'door_locked', w: DOOR_W, h: DOOR_H, kind: 'door', state: 'locked' });
     defs.push({ name: 'door_open', w: DOOR_W, h: DOOR_H, kind: 'door', state: 'open' });
+    for (const sprite of PICKUP_SPRITES) {
+        defs.push({ name: sprite, w: PICKUP_CELL, h: PICKUP_CELL, kind: 'pickup', sprite });
+    }
     return defs;
 }
 
@@ -181,6 +194,13 @@ export function doorFrameName(doorOrState) {
     if (state === 'locked') return 'door_locked';
     if (state === 'open') return 'door_open';
     return 'door_closed';
+}
+
+export function pickupFrameName(pickupOrName) {
+    const raw = typeof pickupOrName === 'string'
+        ? pickupOrName
+        : (pickupOrName && pickupOrName.atlasFrame) || '';
+    return FRAME_NAME_SET.has(raw) ? raw : 'pickup_daypack';
 }
 
 /* ------------------------------------------------------------------------- *
@@ -414,6 +434,99 @@ function drawDoorFrame(ctx, frame) {
 }
 
 /* ------------------------------------------------------------------------- *
+ * Canvas2D drawing — ground pickup props (48 x 48, Suburban Dusk inked)
+ * ------------------------------------------------------------------------- */
+
+function drawPickupFrame(ctx, frame) {
+    const ink = '#0c1018';
+    const shadow = 'rgba(0, 0, 0, 0.38)';
+    const cream = '#f0e4cc';
+    const amber = '#e8a245';
+    const amberHot = '#ffb347';
+
+    ctx.save();
+    ctx.translate(frame.x, frame.y);
+
+    switch (frame.sprite) {
+        case 'pickup_daypack': {
+            fillRR(ctx, 11, 13, 28, 28, 7, shadow, null, 0);
+            fillRR(ctx, 18, 6, 12, 8, 4, null, ink, 2.5);
+            fillRR(ctx, 10, 11, 28, 27, 6, '#7a7456', ink, 2.5);
+            strokeLine(ctx, 15, 13, 15, 36, cream, 2.4);
+            strokeLine(ctx, 33, 13, 33, 36, cream, 2.4);
+            fillRR(ctx, 15, 22, 18, 12, 3, '#645f46', ink, 1.8);
+            strokeLine(ctx, 17, 25, 31, 25, amber, 2.2);
+            fillCircle(ctx, 24, 29, 2, amber, ink, 1);
+            break;
+        }
+        case 'pickup_flashlight': {
+            fillRR(ctx, 8, 21, 34, 12, 5, shadow, null, 0);
+            fillRR(ctx, 7, 19, 24, 10, 4, '#39415a', ink, 2.2);
+            strokeLine(ctx, 13, 20, 13, 28, ink, 1.6);
+            strokeLine(ctx, 18, 20, 18, 28, ink, 1.6);
+            strokeLine(ctx, 23, 20, 23, 28, ink, 1.6);
+            fillRR(ctx, 28, 15, 12, 18, 3, '#4c5670', ink, 2.2);
+            fillRR(ctx, 36, 16, 5, 16, 2, amber, ink, 1.4);
+            fillCircle(ctx, 39, 24, 4.2, amberHot, amber, 1.4);
+            strokeLine(ctx, 10, 21.5, 26, 21.5, 'rgba(240, 228, 204, 0.35)', 1.5);
+            break;
+        }
+        case 'pickup_bat': {
+            // Stub-friendly angled ash bat (uses strokeLine/fillCircle, no ctx.rotate).
+            strokeLine(ctx, 11, 37, 39, 13, shadow, 9);
+            strokeLine(ctx, 9, 36, 19, 27, ink, 7.5);
+            strokeLine(ctx, 9, 36, 19, 27, '#1a1f29', 4.5);
+            fillCircle(ctx, 9, 36, 3.6, '#2c3545', ink, 1.8);
+            strokeLine(ctx, 18, 28, 37, 11, ink, 11);
+            strokeLine(ctx, 18, 28, 37, 11, '#c9a878', 7);
+            strokeLine(ctx, 19, 25.5, 35, 11.5, cream, 1.8);
+            fillCircle(ctx, 37, 11, 3.8, '#c9a878', ink, 1.6);
+            break;
+        }
+        case 'pickup_headset': {
+            fillCircle(ctx, 24, 27, 15, shadow, null, 0);
+            ctx.beginPath();
+            ctx.arc(24, 23, 13, Math.PI * 0.92, Math.PI * 2.08);
+            ctx.lineWidth = 6;
+            ctx.strokeStyle = ink;
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(24, 23, 13, Math.PI * 0.92, Math.PI * 2.08);
+            ctx.lineWidth = 3.2;
+            ctx.strokeStyle = '#39415a';
+            ctx.stroke();
+            fillRR(ctx, 7, 21, 9, 14, 4, '#2c3545', ink, 2);
+            fillRR(ctx, 32, 21, 9, 14, 4, '#2c3545', ink, 2);
+            fillRR(ctx, 11, 23, 4, 10, 2, '#18202c', null, 0);
+            fillRR(ctx, 33, 23, 4, 10, 2, '#18202c', null, 0);
+            strokeLine(ctx, 12, 33, 24, 39, ink, 2.4);
+            fillCircle(ctx, 25, 39, 2.2, amber, ink, 1);
+            fillCircle(ctx, 37, 26, 1.8, amber, null, 0);
+            break;
+        }
+        case 'pickup_extinguisher': {
+            fillRR(ctx, 15, 13, 20, 30, 6, shadow, null, 0);
+            fillRR(ctx, 19, 6, 10, 7, 2, '#c8d0dc', ink, 1.8);
+            strokeLine(ctx, 24, 8, 35, 6, '#d0d5dd', 2.4);
+            strokeLine(ctx, 24, 9, 36, 18, '#1a1f29', 2.4);
+            fillRR(ctx, 33, 17, 5, 6, 1.5, '#1a1f29', ink, 1);
+            fillRR(ctx, 14, 12, 20, 29, 7, '#b83a32', ink, 2.4);
+            fillRR(ctx, 16, 21, 16, 9, 1.5, cream, ink, 1.2);
+            strokeLine(ctx, 18, 25.5, 30, 25.5, '#b83a32', 1.6);
+            fillCircle(ctx, 24, 10, 2.4, amber, ink, 1);
+            strokeLine(ctx, 18, 15, 18, 37, 'rgba(255, 255, 255, 0.22)', 1.8);
+            break;
+        }
+        default: {
+            fillCircle(ctx, 24, 24, 12, amber, ink, 2);
+            break;
+        }
+    }
+
+    ctx.restore();
+}
+
+/* ------------------------------------------------------------------------- *
  * Canvas generation + Phaser texture registration
  * ------------------------------------------------------------------------- */
 
@@ -428,6 +541,7 @@ export function buildAtlasCanvas(doc) {
     if (!ctx) return canvas;
     for (const frame of ATLAS_FRAMES) {
         if (frame.kind === 'door') drawDoorFrame(ctx, frame);
+        else if (frame.kind === 'pickup') drawPickupFrame(ctx, frame);
         else drawContainerFrame(ctx, frame);
     }
     return canvas;
@@ -460,10 +574,12 @@ export default {
     ATLAS_FRAMES,
     ATLAS_FRAME_NAMES,
     CONTAINER_SPRITES,
+    PICKUP_SPRITES,
     getAtlasFrame,
     containerFrameName,
     containerTint,
     doorFrameName,
+    pickupFrameName,
     buildAtlasCanvas,
     registerSuburbsAtlas,
 };

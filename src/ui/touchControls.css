@@ -259,6 +259,10 @@
     display: none;
 }
 
+.tc-pill[hidden] {
+    display: none;
+}
+
 /* Compact landscape phones: keep targets >= 56px, tuck slightly tighter */
 @media (max-height: 430px) {
     .tc-hint-move {

@@ -68,7 +68,20 @@ import {
     containerFrameName,
     containerTint,
     doorFrameName,
+    pickupFrameName,
 } from './suburbsAtlas.js';
+import {
+    createPickupState,
+    isPickupTaken,
+    takePickup,
+    hudLoadout,
+    pickupsForContext,
+    resolvePickupPosition,
+    findNearbyPickup,
+    pickupPromptTarget,
+    pickupToCollectedLootEntry,
+    getPickupById,
+} from './tutorialPickups.js';
 import { createNoisePulse, stepNoisePulses, noisePulseRadius } from './noisePulses.js';
 import { createLootDrawer, containerInteractVerb, markContainerOpened } from '../ui/lootDrawer.js';
 
@@ -174,16 +187,21 @@ export class SuburbsScene extends Phaser.Scene {
         this._visionCache = { mode: null, x: NaN, y: NaN, angle: NaN, outerPts: null, innerPts: null };
         this.noisePulses = [];
         this.collectedLoot = [];
+        this.pickupState = createPickupState();
+        this._lastLoadoutKey = '';
 
         /* ---------- render layers ---------- */
         this.worldGfx = this.add.graphics().setDepth(0);
         this.overworldRT = null;
         this._interiorRTCache = new Map();
         this._activeInteriorRT = null;
-        // Layer 2: interactive containers + one-way door panels from ONE atlas texture.
+        // Layer 2: interactive containers + one-way door panels + ground pickups from ONE atlas texture.
         this._propLayer = this.add.container(0, 0).setDepth(2);
         this._containerSprites = new Map();
         this._doorSprites = new Map();
+        this._pickupLayer = this.add.container(0, 0).setDepth(2);
+        this._pickupPool = [];
+        this._activePickupSprites = new Map();
         this.labelLayer = this.add.container(0, 0).setDepth(3);
         this.overlayGfx = this.add.graphics().setDepth(10);
         this.fxGfx = this.add.graphics().setDepth(11);
@@ -240,6 +258,7 @@ export class SuburbsScene extends Phaser.Scene {
         this.inputController._lastAimAngle = this.aimAngle;
         // No firearms in the walkthrough — keep the RELOAD pill hidden.
         this.inputController.setReloadVisible(false);
+        this._syncHudLoadout();
 
         /* ---------- contextual interact popup (replaces stationary USE) ---------- */
         this.interactPrompt = createInteractPrompt({
@@ -279,6 +298,13 @@ export class SuburbsScene extends Phaser.Scene {
             this._propLayer.destroy();
             this._propLayer = null;
         }
+        if (this._pickupLayer) {
+            this._pickupLayer.removeAll(true);
+            this._pickupLayer.destroy();
+            this._pickupLayer = null;
+        }
+        this._pickupPool = [];
+        this._activePickupSprites && this._activePickupSprites.clear();
         this._containerSprites && this._containerSprites.clear();
         this._doorSprites && this._doorSprites.clear();
         this.noisePulses = [];
@@ -417,9 +443,9 @@ export class SuburbsScene extends Phaser.Scene {
         }
 
         // --- PACK pill / Tab ---
-        if (frame.toggleInventory) {
+        if (frame.toggleInventory && this.hud) {
             const n = this.collectedLoot.length;
-            if (this.hud) this.hud.toast(n ? `PACK — ${n} ITEM${n === 1 ? '' : 'S'} COLLECTED` : 'PACK — empty', 'info');
+            this.hud.toast(!hudLoadout(this.pickupState).hasPack ? 'POCKETS ONLY — FIND A DAYPACK' : (n ? `PACK — ${n} ITEM${n === 1 ? '' : 'S'} COLLECTED` : 'PACK — empty'), 'info');
         }
 
         this._updateCamera(dt);
@@ -443,31 +469,114 @@ export class SuburbsScene extends Phaser.Scene {
      * --------------------------------------------------------------------- */
 
     /**
+     * Progressive HUD gate (DOM-write cached): PACK stays hidden until the
+     * daypack is picked up; RELOAD stays hidden until a firearm is equipped.
+     */
+    _syncHudLoadout() {
+        if (!this.inputController) return;
+        const loadout = hudLoadout(this.pickupState);
+        const key = `${loadout.hasPack ? 1 : 0}|${loadout.hasMelee ? 1 : 0}|${loadout.hasFirearm ? 1 : 0}|${loadout.hasHeadset ? 1 : 0}`;
+        if (key === this._lastLoadoutKey) return;
+        this._lastLoadoutKey = key;
+        this.inputController.setPackVisible(loadout.hasPack);
+        this.inputController.setReloadVisible(loadout.hasFirearm);
+    }
+
+    _pickupContext() {
+        return {
+            mode: this.mode,
+            houseId: this.house ? this.house.id : null,
+            floorNumber: this.floorNumber,
+        };
+    }
+
+    _releasePickupSprites() {
+        if (this._pickupPool) {
+            for (const img of this._pickupPool) {
+                img.setVisible(false);
+                img.setActive(false);
+            }
+        }
+        if (this._activePickupSprites) this._activePickupSprites.clear();
+    }
+
+    /**
+     * Layer 2 pooled ground-pickup sprites from `suburbs_atlas`.
+     * Zero Phaser.Graphics allocations; sprites are recycled across transitions.
+     */
+    _syncPickupSprites() {
+        this._releasePickupSprites();
+        if (!this._pickupLayer) return;
+        const list = pickupsForContext(this._pickupContext(), this.pickupState);
+        const floorGeom = this.mode === 'interior' ? this.geom : null;
+        for (const pickup of list) {
+            const pos = resolvePickupPosition(pickup, floorGeom);
+            if (!pos) continue;
+            const frame = pickupFrameName(pickup.atlasFrame);
+            let img = this._pickupPool.find((spr) => !spr.active);
+            if (!img) {
+                img = this.add.image(pos.x, pos.y, ATLAS_KEY, frame);
+                img.setOrigin(0.5, 0.5);
+                this._pickupPool.push(img);
+                this._pickupLayer.add(img);
+            } else {
+                img.setPosition(pos.x, pos.y);
+                img.setFrame(frame);
+            }
+            const size = pickup.displaySize || 32;
+            img.setDisplaySize(size, size);
+            img.setVisible(true);
+            img.setActive(true);
+            this._activePickupSprites.set(pickup.id, img);
+        }
+    }
+
+    /**
      * Descriptor for the Contextual Interact Popup Pill — null when nothing is
-     * in range. Overworld doors → OPEN/ENTER, stairs → GO UPSTAIRS/DOWNSTAIRS,
-     * exterior exits → EXIT · SUBURBS.
+     * in range. Overworld doors → OPEN/ENTER, ground pickups → PICK UP,
+     * stairs → GO UPSTAIRS/DOWNSTAIRS, exterior exits → EXIT · SUBURBS.
      */
     _currentInteractTarget() {
         if (this.transitioning) return null;
         if (this.mode === 'overworld') {
-            const portal = findNearbyOverworldPortal(this.pos.x, this.pos.y);
-            if (!portal) return null;
-            if (portal.exit === 'garage') {
-                return { kind: 'door', action: 'enter', label: `${portal.house} GARAGE` };
-            }
-            if (portal.exit === 'back') {
-                return { kind: 'door', action: 'open', label: `${portal.house} BACK DOOR` };
-            }
-            return { kind: 'door', action: 'open', label: `${portal.house} FRONT DOOR` };
+            const hit = this._findOverworldInteractable();
+            return hit ? hit.target : null;
         }
         const hit = this._findInteriorInteractable();
         return hit ? hit.target : null;
     }
 
+    _findOverworldInteractable() {
+        let best = null;
+        const portal = findNearbyOverworldPortal(this.pos.x, this.pos.y);
+        if (portal) {
+            const dist = Math.hypot(this.pos.x - portal.x, this.pos.y - portal.y);
+            let target;
+            if (portal.exit === 'garage') {
+                target = { kind: 'door', action: 'enter', label: `${portal.house} GARAGE` };
+            } else if (portal.exit === 'back') {
+                target = { kind: 'door', action: 'open', label: `${portal.house} BACK DOOR` };
+            } else {
+                target = { kind: 'door', action: 'open', label: `${portal.house} FRONT DOOR` };
+            }
+            best = { type: 'portal', item: portal, dist, target };
+        }
+        const pickupHit = findNearbyPickup(this._pickupContext(), this.pos.x, this.pos.y, this.pickupState);
+        if (pickupHit && (!best || pickupHit.dist < best.dist)) {
+            best = {
+                type: 'pickup',
+                item: pickupHit.pickup,
+                dist: pickupHit.dist,
+                target: pickupPromptTarget(pickupHit.pickup),
+            };
+        }
+        return best;
+    }
+
     /**
      * Nearest interactable on the current interior floor: exterior/stairs
-     * portal, closed/locked one-way door, or searchable container. Each entry
-     * carries the Contextual Interact Popup target descriptor.
+     * portal, closed/locked one-way door, searchable container, or ground pickup.
+     * Each entry carries the Contextual Interact Popup target descriptor.
      */
     _findInteriorInteractable() {
         const x = this.pos.x;
@@ -518,6 +627,16 @@ export class SuburbsScene extends Phaser.Scene {
                 },
             };
         }
+
+        const pickupHit = findNearbyPickup(this._pickupContext(), x, y, this.pickupState, this.geom);
+        if (pickupHit && (!best || pickupHit.dist < best.dist)) {
+            best = {
+                type: 'pickup',
+                item: pickupHit.pickup,
+                dist: pickupHit.dist,
+                target: pickupPromptTarget(pickupHit.pickup),
+            };
+        }
         return best;
     }
 
@@ -532,11 +651,17 @@ export class SuburbsScene extends Phaser.Scene {
 
     _handleInteract() {
         if (this.mode === 'overworld') {
-            const portal = findNearbyOverworldPortal(this.pos.x, this.pos.y);
-            if (portal) this._enterHouse(portal.house, portal.exit);
+            const hit = this._findOverworldInteractable();
+            if (!hit) return;
+            if (hit.type === 'pickup') this._interactPickup(hit.item);
+            else if (hit.type === 'portal') this._enterHouse(hit.item.house, hit.item.exit);
             return;
         }
         const hit = this._findInteriorInteractable();
+        if (hit && hit.type === 'pickup') {
+            this._interactPickup(hit.item);
+            return;
+        }
         if (hit && hit.type === 'door') {
             this._interactDoor(hit.item);
             return;
@@ -552,6 +677,26 @@ export class SuburbsScene extends Phaser.Scene {
         } else if (p.kind === 'exterior') {
             this._exitHouse(p.exit);
         }
+    }
+
+    /** Consume a ground pickup, update run state, push to collectedLoot, refresh HUD. */
+    _interactPickup(pickup) {
+        if (!pickup || isPickupTaken(this.pickupState, pickup.id)) return;
+        this.pickupState = takePickup(this.pickupState, pickup.id);
+        const entry = pickupToCollectedLootEntry(pickup);
+        if (entry) this.collectedLoot.push(entry);
+        const spr = this._activePickupSprites && this._activePickupSprites.get(pickup.id);
+        if (spr) {
+            spr.setVisible(false);
+            spr.setActive(false);
+            this._activePickupSprites.delete(pickup.id);
+        }
+        // Force FX layer refresh so the H9 flashlight beam turns off immediately.
+        this._lastFxDrawMs = -999;
+        this._syncHudLoadout();
+        if (this.hud) this.hud.toast(`PICKED UP · ${String(pickup.label).toUpperCase()}`, 'info');
+        this._lastPrompt = '';
+        this._updateHud();
     }
 
     /** One-way interior door: push open (quiet) or force locked (noisy ring). */
@@ -784,9 +929,12 @@ export class SuburbsScene extends Phaser.Scene {
         this._syncInteractPrompt();
         if (this.mode === 'overworld') {
             const near = findNearbyOverworldPortal(this.pos.x, this.pos.y);
+            const nearPickup = !near ? findNearbyPickup(this._pickupContext(), this.pos.x, this.pos.y, this.pickupState) : null;
             const sub = near
                 ? `${near.house} · ${near.exit.toUpperCase()} DOOR · ${near.template.toUpperCase()}`
-                : 'OVERWORLD · START X · NO ENEMIES · LOOT INSIDE HOUSES';
+                : (nearPickup
+                    ? `OVERWORLD · ${nearPickup.pickup.label.toUpperCase()}`
+                    : 'OVERWORLD · START X · NO ENEMIES · LOOT INSIDE HOUSES');
             this.hud.update({ title: 'SUBURBS CUL-DE-SAC', sub });
         } else {
             const room = roomAtPixel(this.geom, this.pos.x, this.pos.y);
@@ -906,6 +1054,9 @@ export class SuburbsScene extends Phaser.Scene {
             this._drawCrashSiteLabelsOnly();
             this._drawHouseLabelsOnly();
         }
+
+        // --- Layer 2 pooled overworld ground pickups (daypack + flashlight by H9 minivan)
+        this._syncPickupSprites();
 
         // --- twilight dusk overlay (static, above world art)
         const og = this.overlayGfx;
@@ -1793,8 +1944,9 @@ export class SuburbsScene extends Phaser.Scene {
             }
         }
 
-        // ---- Layer 2: interactive containers + one-way door panels from the atlas
+        // ---- Layer 2: interactive containers + one-way door panels + ground pickups from the atlas
         this._buildInteriorProps(pop);
+        this._syncPickupSprites();
 
         // ---- dusk overlay
         const og = this.overlayGfx;
@@ -1869,6 +2021,30 @@ export class SuburbsScene extends Phaser.Scene {
             const glow = 0.88 + 0.12 * Math.sin(time * 0.004);
             fx.fillStyle(0xff7a2a, 0.05 * glow);
             fx.fillCircle(CRASH_SITE.center.x, CRASH_SITE.center.y, 340);
+
+            // switched-on starter flashlight amber beam breadcrumb beside H9 minivan
+            if (!isPickupTaken(this.pickupState, 'flashlight')) {
+                const fl = getPickupById('flashlight');
+                if (fl && fl.placement && fl.placement.scope === 'overworld') {
+                    const bx = fl.placement.x;
+                    const by = fl.placement.y;
+                    const beamAngle = 2.45; // WSW toward the entrance stem
+                    const beamHalf = 0.34;
+                    const beamLen = 148;
+                    const flFlick = 0.92 + 0.08 * Math.sin(time * 0.008);
+                    fx.fillStyle(PAL.amber, 0.13 * flFlick);
+                    fx.fillTriangle(
+                        bx,
+                        by,
+                        bx + Math.cos(beamAngle - beamHalf) * beamLen,
+                        by + Math.sin(beamAngle - beamHalf) * beamLen,
+                        bx + Math.cos(beamAngle + beamHalf) * beamLen,
+                        by + Math.sin(beamAngle + beamHalf) * beamLen
+                    );
+                    fx.fillStyle(PAL.amberHot, 0.85 * flFlick);
+                    fx.fillCircle(bx, by, 5);
+                }
+            }
         }
 
         // --- two-layer raycast vision cone (single 32-ray pass + pose cache; inner cone derived cheaply)

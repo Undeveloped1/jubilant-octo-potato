@@ -232,6 +232,15 @@ export class InputController {
         }
     }
 
+    /**
+     * Show/hide the touch PACK pill (hidden at spawn before a daypack is picked up).
+     */
+    setPackVisible(visible) {
+        if (this.touchControls && typeof this.touchControls.setPackVisible === 'function') {
+            this.touchControls.setPackVisible(!!visible);
+        }
+    }
+
     getAimAngle() {
         return this.frame.aimAngle;
     }

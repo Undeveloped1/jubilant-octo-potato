@@ -189,12 +189,15 @@ class TouchButton {
  * }} handlers
  */
 export function createTouchControls(handlers = {}) {
-    if (typeof document === 'undefined') return null;
+    const doc = handlers.document || (typeof document !== 'undefined' ? document : null);
+    if (!doc) return null;
+    const mount = handlers.mountEl || doc.body;
+    if (!mount) return null;
 
-    const existing = document.getElementById('touch-controls');
+    const existing = doc.getElementById ? doc.getElementById('touch-controls') : null;
     if (existing) existing.remove();
 
-    const root = document.createElement('div');
+    const root = doc.createElement('div');
     root.id = 'touch-controls';
     root.className = 'tc-root';
     root.setAttribute('aria-hidden', 'true');
@@ -223,7 +226,7 @@ export function createTouchControls(handlers = {}) {
             <button type="button" class="tc-btn tc-btn-reload" data-action="reload">RELOAD</button>
         </div>
     `;
-    document.body.appendChild(root);
+    mount.appendChild(root);
 
     const cleanup = [];
     const moveZone = root.querySelector('.tc-zone-move');
@@ -267,15 +270,30 @@ export function createTouchControls(handlers = {}) {
     cleanup.push(() => root.remove());
 
     const reloadBtnEl = root.querySelector('.tc-btn-reload');
+    const packBtnEl = root.querySelector('.tc-btn-inventory');
+
+    let _reloadVisible = true;
     function setReloadVisible(visible) {
-        if (!reloadBtnEl) return;
-        if (visible) reloadBtnEl.removeAttribute('hidden');
+        const next = !!visible;
+        if (!reloadBtnEl || next === _reloadVisible) return;
+        _reloadVisible = next;
+        if (next) reloadBtnEl.removeAttribute('hidden');
         else reloadBtnEl.setAttribute('hidden', '');
+    }
+
+    let _packVisible = true;
+    function setPackVisible(visible) {
+        const next = !!visible;
+        if (!packBtnEl || next === _packVisible) return;
+        _packVisible = next;
+        if (next) packBtnEl.removeAttribute('hidden');
+        else packBtnEl.setAttribute('hidden', '');
     }
 
     return {
         root,
         setReloadVisible,
+        setPackVisible,
         destroy() {
             cleanup.forEach((fn) => { try { fn(); } catch (e) { /* ignore */ } });
             cleanup.length = 0;
