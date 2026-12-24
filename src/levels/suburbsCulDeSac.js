@@ -575,6 +575,26 @@ export const OBSTACLES = Object.freeze([
 ]);
 
 /* ------------------------------------------------------------------------- *
+ * Overworld ambient walker spawns (L01 §6 — Phase 2 first walkers)
+ *
+ * 7 upright walkers (walker_a / walker_b) across the bulb, far side of the
+ * center island, and curb-car ambush shoulders + 1 walker_crawler near the
+ * east crash strip nose. Zero spawns in the entrance stem near Start X so
+ * the player can always leave the driveway calmly.
+ * ------------------------------------------------------------------------- */
+
+export const AMBIENT_SPAWNS = Object.freeze([
+    Object.freeze({ id: 'ambient-bulb-nw', type: 'walker_a', x: 860, y: 720, facing: 0.6, patrolRadius: 70, zone: 'bulb-nw' }),
+    Object.freeze({ id: 'ambient-bulb-n', type: 'walker_b', x: 1200, y: 620, facing: Math.PI / 2, patrolRadius: 80, zone: 'bulb-n' }),
+    Object.freeze({ id: 'ambient-bulb-ne', type: 'walker_a', x: 1540, y: 740, facing: 2.4, patrolRadius: 70, zone: 'bulb-ne' }),
+    Object.freeze({ id: 'ambient-bulb-w', type: 'walker_b', x: 760, y: 1080, facing: 0.1, patrolRadius: 65, zone: 'bulb-w' }),
+    Object.freeze({ id: 'ambient-bulb-e', type: 'walker_a', x: 1640, y: 1080, facing: Math.PI, patrolRadius: 65, zone: 'bulb-e' }),
+    Object.freeze({ id: 'ambient-shoulder-w', type: 'walker_b', x: 680, y: 1520, facing: 0.4, patrolRadius: 55, zone: 'shoulder-w' }),
+    Object.freeze({ id: 'ambient-shoulder-e', type: 'walker_a', x: 1700, y: 1340, facing: 2.2, patrolRadius: 55, zone: 'shoulder-e' }),
+    Object.freeze({ id: 'ambient-crash-east', type: 'walker_crawler', x: 1860, y: 2140, facing: Math.PI, patrolRadius: 45, zone: 'crash-east' }),
+]);
+
+/* ------------------------------------------------------------------------- *
  * Level definition (spec §6 schema)
  * ------------------------------------------------------------------------- */
 
@@ -610,7 +630,7 @@ export const SUBURBS_CUL_DE_SAC = Object.freeze({
         start: START_SPAWN,
         crashSite: CRASH_SITE,
         exitGates: EXIT_GATES,
-        ambientSpawns: [],
+        ambientSpawns: AMBIENT_SPAWNS,
     },
     interiors: INTERIORS,
     progressionHooks: {

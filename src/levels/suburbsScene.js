@@ -103,6 +103,15 @@ import {
     smokePlumeProgress,
 } from './fireBarrier.js';
 import { createLootDrawer, containerInteractVerb, markContainerOpened } from '../ui/lootDrawer.js';
+import {
+    WALKER_STATES,
+    WALKER_TUNING,
+    getWalkerDef,
+    createWalkerState,
+    stepWalkers,
+    collectSoundFlags,
+} from './walkers.js';
+import { isPointInVision } from '../vision.js';
 
 /* ------------------------------------------------------------------------- *\
  * Tuning
@@ -213,6 +222,9 @@ export class SuburbsScene extends Phaser.Scene {
         this.pickupState = createPickupState();
         this._lastLoadoutKey = '';
         this._crashSiteLabel = null;
+        this.walkerState = createWalkerState(SUBURBS_CUL_DE_SAC.overworld.ambientSpawns);
+        this._soundFlagLabels = [];
+        this._lastAcousticToastMs = -9999;
 
         /* ---------- render layers ---------- */
         this.worldGfx = this.add.graphics().setDepth(0);
@@ -336,6 +348,13 @@ export class SuburbsScene extends Phaser.Scene {
         this.noisePulses = [];
         this.smokePlumes = [];
         this._crashSiteLabel = null;
+        if (this._soundFlagLabels) {
+            for (const lbl of this._soundFlagLabels) {
+                try { lbl.destroy(); } catch (e) { /* ignore */ }
+            }
+            this._soundFlagLabels = [];
+        }
+        this.walkerState = null;
         if (this.labelLayer) {
             this.labelLayer.removeAll(true);
         }
@@ -478,6 +497,24 @@ export class SuburbsScene extends Phaser.Scene {
         }
 
         this._updateCamera(dt);
+        if (this.mode === 'overworld' && this.walkerState) {
+            const wv = this.cameras.main && this.cameras.main.worldView;
+            const viewBounds = (wv && wv.width > 0 && wv.height > 0)
+                ? { x: wv.x, y: wv.y, width: wv.width, height: wv.height }
+                : null;
+            const hasHeadset = hudLoadout(this.pickupState).hasHeadset;
+            const walkerEvents = stepWalkers(this.walkerState, dt, {
+                playerPos: this.pos,
+                noisePulses: this.noisePulses,
+                nowMs: this._clock * 1000,
+                geom: this.overworldGeom,
+                sightRects: this.overworldGeom.sightRects,
+                viewBounds,
+                cullMargin: WALKER_TUNING.cullMarginPx,
+                hasHeadset,
+            });
+            this._handleWalkerEvents(walkerEvents, hasHeadset, time);
+        }
         this._drawDynamic(time);
         // Redraw handles fx/cone/player each frame; only update HUD when text changes.
         this._updateHud();
@@ -1042,7 +1079,7 @@ export class SuburbsScene extends Phaser.Scene {
                         ? 'SOUTH EXIT · ROAD TO ZONE 2 OPEN'
                         : (nearFire
                             ? 'PLANE CRASH · JET-FUEL FIRE'
-                            : 'OVERWORLD · START X · NO ENEMIES · LOOT INSIDE HOUSES')));
+                            : 'OVERWORLD · START X · WATCH SIGHTLINES & SOUND')));
             this.hud.update({ title: 'SUBURBS CUL-DE-SAC', sub });
         } else {
             const room = roomAtPixel(this.geom, this.pos.x, this.pos.y);
@@ -1095,6 +1132,7 @@ export class SuburbsScene extends Phaser.Scene {
         this.noisePulses.length = 0;
         this._clearInteriorProps();
         this._clearLabels();
+        this._hideSoundFlagLabels();
         this._lastFxDrawMs = -999;
         this._visionCache.mode = null;
 
@@ -1878,6 +1916,7 @@ export class SuburbsScene extends Phaser.Scene {
         this.visionGfx.clear();
         if (this.noiseGfx) this.noiseGfx.clear();
         this._clearLabels();
+        this._hideSoundFlagLabels();
         this._lastFxDrawMs = -999;
         this._visionCache.mode = null;
 
@@ -2209,6 +2248,9 @@ export class SuburbsScene extends Phaser.Scene {
                     fx.fillCircle(bx, by, 5);
                 }
             }
+
+            // --- L01 placeholder walkers & proximity sound flags (15 Hz throttled fxGfx)
+            this._drawWalkersAndSoundFlags(fx, time);
         }
 
         // --- two-layer raycast vision cone (single 32-ray pass + pose cache; inner cone derived cheaply)
@@ -2295,6 +2337,139 @@ export class SuburbsScene extends Phaser.Scene {
         pg.fillCircle(x, y, PLAYER_RADIUS * 0.52);
         pg.lineStyle(3, 0xf4e9d4, 0.9);
         pg.lineBetween(x, y, x + Math.cos(this.aimAngle) * 18, y + Math.sin(this.aimAngle) * 18);
+    }
+
+    _handleWalkerEvents(events, hasHeadset, timeMs) {
+        if (!hasHeadset || !this.hud || !Array.isArray(events) || !events.length) return;
+        if (timeMs - this._lastAcousticToastMs < 2400) return;
+        const cue = events.find((ev) => (ev.kind === 'chase' || ev.kind === 'investigate') && ev.label);
+        if (!cue) return;
+        this._lastAcousticToastMs = timeMs;
+        this.hud.toast(`HEADSET · ${cue.label}`, cue.kind === 'chase' ? 'warn' : 'info');
+    }
+
+    _hideSoundFlagLabels() {
+        if (!this._soundFlagLabels) return;
+        for (const lbl of this._soundFlagLabels) lbl.setVisible(false);
+    }
+
+    _acquireSoundFlagLabel(index) {
+        if (!this._soundFlagLabels) this._soundFlagLabels = [];
+        while (this._soundFlagLabels.length <= index) {
+            const t = this.add.text(0, 0, '', {
+                fontFamily: '"JetBrains Mono", monospace',
+                fontSize: '9px',
+                color: '#ffb347',
+                fontStyle: 'bold',
+                align: 'center',
+                resolution: 2,
+            });
+            t.setOrigin(0.5, 0.5);
+            t.setDepth(12);
+            t.setVisible(false);
+            this._soundFlagLabels.push(t);
+        }
+        return this._soundFlagLabels[index];
+    }
+
+    _drawWalkersAndSoundFlags(fx, time) {
+        if (!this.walkerState || !Array.isArray(this.walkerState.walkers)) {
+            this._hideSoundFlagLabels();
+            return;
+        }
+        const px = this.pos.x;
+        const py = this.pos.y;
+        const sightRects = this.overworldGeom.sightRects;
+        const coneRange = WALKTHROUGH_TUNING.overworldConeRange;
+        const coneHalf = WALKTHROUGH_TUNING.overworldConeHalfAngle;
+
+        for (const w of this.walkerState.walkers) {
+            if (!w || !w.active) continue;
+            const def = getWalkerDef(w.type);
+            const dist = Math.hypot(w.x - px, w.y - py);
+            const inCone = dist <= DUSK_VISION.CLOSE_VISIBLE_RADIUS
+                || isPointInVision(w.x, w.y, px, py, this.aimAngle, coneHalf, coneRange, sightRects);
+            const alpha = inCone ? 1.0 : 0.55;
+            const cos = Math.cos(w.facing);
+            const sin = Math.sin(w.facing);
+
+            if (def.stance === 'onAllFours') {
+                // Prone elongated crawler silhouette along facing direction
+                const backX = w.x - cos * 8;
+                const backY = w.y - sin * 8;
+                fx.fillStyle(0x0c1018, 0.85 * alpha);
+                fx.fillCircle(backX, backY, w.radius + 1);
+                fx.fillCircle(w.x + cos * 3, w.y + sin * 3, w.radius + 1.5);
+                fx.fillStyle(def.accentColor, alpha);
+                fx.fillCircle(backX, backY, w.radius - 1);
+                fx.fillStyle(def.color, alpha);
+                fx.fillCircle(w.x + cos * 3, w.y + sin * 3, w.radius - 1);
+            } else {
+                fx.fillStyle(0x0c1018, 0.9 * alpha);
+                fx.fillCircle(w.x, w.y, w.radius + 2);
+                fx.fillStyle(def.color, alpha);
+                fx.fillCircle(w.x, w.y, w.radius);
+                fx.fillStyle(def.accentColor, 0.85 * alpha);
+                fx.fillCircle(w.x, w.y, w.radius * 0.52);
+            }
+
+            // Facing tick mark
+            fx.lineStyle(2.5, 0xf0e4cc, 0.92 * alpha);
+            fx.lineBetween(
+                w.x + cos * (w.radius * 0.45),
+                w.y + sin * (w.radius * 0.45),
+                w.x + cos * (w.radius + 7),
+                w.y + sin * (w.radius + 7)
+            );
+
+            // State alert pip
+            if (w.state === WALKER_STATES.CHASE) {
+                const pipY = w.y - w.radius - 9;
+                fx.fillStyle(DUSK_VISION.CRIMSON, 0.35);
+                fx.fillCircle(w.x, pipY, 7);
+                fx.fillStyle(DUSK_VISION.CRIMSON, 0.95);
+                fx.fillCircle(w.x, pipY, 4);
+            } else if (w.state === WALKER_STATES.ALERT || w.state === WALKER_STATES.INVESTIGATE) {
+                const pipY = w.y - w.radius - 9;
+                fx.fillStyle(DUSK_VISION.AMBER, 0.95);
+                fx.fillCircle(w.x, pipY, 3.5);
+            }
+        }
+
+        // Proximity sound flags (bare ears → vague amber ripples; headset → wider + labeled pings)
+        const hasHeadset = hudLoadout(this.pickupState).hasHeadset;
+        const flags = collectSoundFlags(this.walkerState.walkers, {
+            playerPos: this.pos,
+            aimAngle: this.aimAngle,
+            coneHalfAngle: coneHalf,
+            coneRange,
+            sightRects,
+            hasHeadset,
+        });
+
+        let usedLabels = 0;
+        for (const flag of flags) {
+            const period = Math.max(200, flag.periodMs || 1000);
+            for (let ring = 0; ring < 2; ring++) {
+                const phase = ((time / period) + ring * 0.5) % 1;
+                const r = 14 + phase * (28 + 20 * flag.intensity);
+                const ringAlpha = (1 - phase) * (0.45 + 0.35 * flag.intensity);
+                fx.lineStyle(2, flag.color, ringAlpha);
+                fx.strokeCircle(flag.x, flag.y, r);
+            }
+            if (hasHeadset && flag.label && usedLabels < 8) {
+                const lbl = this._acquireSoundFlagLabel(usedLabels++);
+                lbl.setText(flag.label);
+                lbl.setColor(flag.state === WALKER_STATES.CHASE ? '#ff6961' : '#ffb347');
+                lbl.setPosition(flag.x, flag.y - 26);
+                lbl.setVisible(true);
+            }
+        }
+        if (this._soundFlagLabels) {
+            for (let i = usedLabels; i < this._soundFlagLabels.length; i++) {
+                this._soundFlagLabels[i].setVisible(false);
+            }
+        }
     }
 }
 

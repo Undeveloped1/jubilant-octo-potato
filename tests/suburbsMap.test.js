@@ -354,7 +354,14 @@ describe('Suburbs Cul-de-Sac overworld (L01)', () => {
         for (const key of ['roads', 'obstacles', 'islands', 'lightPools', 'portals', 'exitGates', 'ambientSpawns']) {
             expect(Array.isArray(level.overworld[key]), key).toBe(true);
         }
-        expect(level.overworld.ambientSpawns).toEqual([]);
+        expect(level.overworld.ambientSpawns.length).toBeGreaterThanOrEqual(6);
+        expect(level.overworld.ambientSpawns.length).toBeLessThanOrEqual(10);
+        for (const sp of level.overworld.ambientSpawns) {
+            expect(typeof sp.id).toBe('string');
+            expect(typeof sp.type).toBe('string');
+            expect(Number.isFinite(sp.x)).toBe(true);
+            expect(Number.isFinite(sp.y)).toBe(true);
+        }
         expect(level.progressionHooks.worldUnlocks.length).toBeGreaterThan(0);
         expect(Array.isArray(level.progressionHooks.radioLeads)).toBe(true);
         expect(Array.isArray(level.progressionHooks.persistentFlags)).toBe(true);
@@ -580,7 +587,7 @@ describe('Suburbs Cul-de-Sac overworld (L01)', () => {
         expect(findForbiddenContent(level)).toEqual([]);
         expect(level.enemySpawns).toEqual([]);
         expect(level.lootTables).toEqual([]);
-        expect(level.overworld.ambientSpawns).toEqual([]);
+        expect(level.overworld.ambientSpawns.every((s) => !Object.keys(s).some((k) => /enemy|loot/i.test(k)))).toBe(true);
         expect(level.overworld.portals.every((p) => !('loot' in p) && !('enemy' in p))).toBe(true);
         for (const h of HOUSES) {
             expect(h.enemySpawns === undefined || h.enemySpawns.length === 0).toBe(true);
