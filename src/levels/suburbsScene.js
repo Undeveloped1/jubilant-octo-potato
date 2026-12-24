@@ -111,6 +111,15 @@ import {
     stepWalkers,
     collectSoundFlags,
 } from './walkers.js';
+import {
+    createCombatState,
+    isDead,
+    buildHealthHudModel,
+    isDamageFlashActive,
+    performMeleeSwing,
+    activeSlashProgress,
+    stepPlayerDamage,
+} from './combat.js';
 import { isPointInVision } from '../vision.js';
 
 /* ------------------------------------------------------------------------- *\
@@ -210,6 +219,7 @@ export class SuburbsScene extends Phaser.Scene {
         this.transitioning = false;
         this.paused = false;
         this.completed = false;
+        this.dead = false;
         this._snapCamera = true;
         this._lastPrompt = '';
         this._clock = 0;
@@ -223,6 +233,8 @@ export class SuburbsScene extends Phaser.Scene {
         this._lastLoadoutKey = '';
         this._crashSiteLabel = null;
         this.walkerState = createWalkerState(SUBURBS_CUL_DE_SAC.overworld.ambientSpawns);
+        this.combatState = createCombatState();
+        this.defeatedMarks = [];
         this._soundFlagLabels = [];
         this._lastAcousticToastMs = -9999;
 
@@ -255,6 +267,8 @@ export class SuburbsScene extends Phaser.Scene {
             onPauseMenu: () => this._goMainMenu(),
             onCompleteMenu: () => this._goMainMenu(),
             onCompleteExplore: () => this._setComplete(false),
+            onRetry: () => this._restartRun(),
+            onDeadMenu: () => this._goMainMenu(),
         });
 
         /* ---------- search / loot bottom-sheet drawer ---------- */
@@ -355,6 +369,9 @@ export class SuburbsScene extends Phaser.Scene {
             this._soundFlagLabels = [];
         }
         this.walkerState = null;
+        this.combatState = null;
+        this.defeatedMarks = [];
+        this.dead = false;
         if (this.labelLayer) {
             this.labelLayer.removeAll(true);
         }
@@ -432,9 +449,13 @@ export class SuburbsScene extends Phaser.Scene {
 
     update(time, delta) {
         const dt = Math.min(delta, 50) / 1000;
-        this._clock += dt;
         if (!this.inputController) return;
         const frame = this.inputController.update();
+
+        if (this.dead) {
+            this._updateHud();
+            return;
+        }
 
         // Pause toggle (Esc / PAUSE pill) — Esc/PAUSE closes loot sheet or end-card first.
         if (frame.pause) {
@@ -447,6 +468,8 @@ export class SuburbsScene extends Phaser.Scene {
             this._updateHud();
             return;
         }
+
+        this._clock += dt;
 
         if (this.transitioning) {
             this._updateHud();
@@ -490,6 +513,13 @@ export class SuburbsScene extends Phaser.Scene {
             this._handleInteract();
         }
 
+        // --- Melee swing (desktop KeyE / mouse / touch aim-and-release while bat equipped) ---
+        const nowMs = this._clock * 1000;
+        const loadout = hudLoadout(this.pickupState);
+        if (frame.melee || frame.firePressed) {
+            this._handleMeleeSwing(loadout, nowMs);
+        }
+
         // --- PACK pill / Tab (silent until daypack is picked up, per L01 §4) ---
         if (frame.toggleInventory && this.hud && hudLoadout(this.pickupState).hasPack) {
             const n = this.collectedLoot.length;
@@ -502,11 +532,11 @@ export class SuburbsScene extends Phaser.Scene {
             const viewBounds = (wv && wv.width > 0 && wv.height > 0)
                 ? { x: wv.x, y: wv.y, width: wv.width, height: wv.height }
                 : null;
-            const hasHeadset = hudLoadout(this.pickupState).hasHeadset;
+            const hasHeadset = loadout.hasHeadset;
             const walkerEvents = stepWalkers(this.walkerState, dt, {
                 playerPos: this.pos,
                 noisePulses: this.noisePulses,
-                nowMs: this._clock * 1000,
+                nowMs,
                 geom: this.overworldGeom,
                 sightRects: this.overworldGeom.sightRects,
                 viewBounds,
@@ -514,6 +544,19 @@ export class SuburbsScene extends Phaser.Scene {
                 hasHeadset,
             });
             this._handleWalkerEvents(walkerEvents, hasHeadset, time);
+            if (this.combatState) {
+                const dmgRes = stepPlayerDamage(this.combatState, {
+                    playerPos: this.pos,
+                    walkerState: this.walkerState,
+                    nowMs,
+                });
+                if (dmgRes.damaged) {
+                    this._lastFxDrawMs = -999;
+                }
+                if (dmgRes.died) {
+                    this._setDead(true);
+                }
+            }
         }
         this._drawDynamic(time);
         // Redraw handles fx/cone/player each frame; only update HUD when text changes.
@@ -729,11 +772,50 @@ export class SuburbsScene extends Phaser.Scene {
 
     _syncInteractPrompt() {
         if (!this.interactPrompt) return;
-        if (this.paused || this.completed || this.transitioning || (this.lootDrawer && this.lootDrawer.isOpen())) {
+        if (this.dead || this.paused || this.completed || this.transitioning || (this.lootDrawer && this.lootDrawer.isOpen())) {
             this.interactPrompt.hide();
             return;
         }
         this.interactPrompt.setTarget(this._currentInteractTarget());
+    }
+
+    _handleMeleeSwing(loadout, nowMs) {
+        if (!this.combatState || isDead(this.combatState)) return;
+        const res = performMeleeSwing(this.combatState, {
+            playerPos: this.pos,
+            aimAngle: this.aimAngle,
+            loadout,
+            walkerState: this.mode === 'overworld' ? this.walkerState : null,
+            nowMs,
+            geom: this.mode === 'overworld' ? this.overworldGeom : null,
+            emitNoise: (nx, ny, radius, loud) => this._emitNoisePulse(nx, ny, radius, loud),
+        });
+        if (!res.swung) return;
+        this._lastFxDrawMs = -999;
+        for (const k of res.kills) {
+            this.defeatedMarks.push({ x: k.x, y: k.y, radius: k.radius || 11 });
+            if (this.defeatedMarks.length > 16) this.defeatedMarks.shift();
+        }
+    }
+
+    _setDead(show) {
+        this.dead = !!show;
+        if (this.dead) {
+            if (this.lootDrawer && this.lootDrawer.isOpen()) this.lootDrawer.close();
+            if (this.inputController) this.inputController.setTouchMove(0, 0);
+            if (this.interactPrompt) this.interactPrompt.hide();
+        }
+        if (this.hud && this.hud.setDead) this.hud.setDead(this.dead);
+        this._lastPrompt = '';
+        this._updateHud();
+    }
+
+    _restartRun() {
+        this.dead = false;
+        this.paused = false;
+        this.completed = false;
+        this.transitioning = false;
+        this.scene.restart();
     }
 
     _handleInteract() {
@@ -1064,6 +1146,12 @@ export class SuburbsScene extends Phaser.Scene {
     _updateHud() {
         if (!this.hud) return;
         this._syncInteractPrompt();
+        if (this.hud.setHealth && this.combatState) {
+            this.hud.setHealth(buildHealthHudModel(this.combatState));
+        }
+        if (this.hud.setDamageFlash && this.combatState) {
+            this.hud.setDamageFlash(isDamageFlashActive(this.combatState, this._clock * 1000));
+        }
         if (this.mode === 'overworld') {
             const near = findNearbyOverworldPortal(this.pos.x, this.pos.y);
             const nearPickup = !near ? findNearbyPickup(this._pickupContext(), this.pos.x, this.pos.y, this.pickupState) : null;
@@ -2144,113 +2232,119 @@ export class SuburbsScene extends Phaser.Scene {
 
         const x = this.pos.x;
         const y = this.pos.y;
+        const nowMs = this._clock * 1000;
 
-        // Throttle overworld flame/lamp flicker redraws to ~15 Hz (saves 4x mobile GPU uploads)
-        if (this.mode === 'overworld' && (time - this._lastFxDrawMs >= 66 || this._lastFxDrawMs < 0)) {
+        // Throttle fxGfx redraws (flame/lamp flicker, walkers, defeated marks, slash arc) to ~15 Hz
+        if (time - this._lastFxDrawMs >= 66 || this._lastFxDrawMs < 0) {
             this._lastFxDrawMs = time;
             fx.clear();
-            // --- flickering sodium-vapor streetlamp glow
-            const lamp = CENTER_ISLAND.features.streetlamp;
-            const flick = 0.85 + 0.15 * Math.sin(time * 0.006) * Math.sin(time * 0.017 + 1.3);
-            for (let i = 2; i >= 1; i--) {
-                fx.fillStyle(PAL.amber, 0.065 * flick * i);
-                fx.fillCircle(lamp.x, lamp.y, 95 * i * flick);
-            }
-            // porch lights
-            for (const pool of SUBURBS_CUL_DE_SAC.overworld.lightPools) {
-                if (pool.kind === 'porch-light') {
-                    fx.fillStyle(PAL.amber, 0.12);
-                    fx.fillCircle(pool.x, pool.y, 26);
+            if (this.mode === 'overworld') {
+                // --- flickering sodium-vapor streetlamp glow
+                const lamp = CENTER_ISLAND.features.streetlamp;
+                const flick = 0.85 + 0.15 * Math.sin(time * 0.006) * Math.sin(time * 0.017 + 1.3);
+                for (let i = 2; i >= 1; i--) {
+                    fx.fillStyle(PAL.amber, 0.065 * flick * i);
+                    fx.fillCircle(lamp.x, lamp.y, 95 * i * flick);
                 }
-            }
-            // --- jet-fuel flames on un-cleared barrier stages only (flicker)
-            const activeStages = getActiveFireStages(this.fireBarrierState);
-            const clearedStages = getClearedFireStages(this.fireBarrierState);
-            const totalStages = this.fireBarrierState.stages.length || 3;
-            const remaining = remainingStages(this.fireBarrierState);
-
-            for (const st of clearedStages) {
-                fx.fillStyle(0x11151e, 0.45);
-                fx.fillCircle(st.x, st.y, st.radius * 0.65);
-                fx.lineStyle(2, 0x7d8796, 0.18);
-                fx.strokeCircle(st.x, st.y, st.radius * 0.5);
-            }
-
-            for (const st of activeStages) {
-                const pulse = 0.75 + 0.25 * Math.sin(time * 0.009 + st.index);
-                fx.fillStyle(0xff7a2a, 0.16 * pulse);
-                fx.fillCircle(st.x, st.y, st.radius);
-                fx.fillStyle(0xffb347, 0.22 * pulse);
-                fx.fillCircle(st.x, st.y, st.radius * 0.5);
-                for (let j = -1; j <= 1; j++) {
-                    const fx0 = st.x + j * 30;
-                    const ph = time * 0.011 + st.index * 2.1 + (j + 1) * 1.4;
-                    const h = 24 + 16 * Math.abs(Math.sin(ph)) + 6 * Math.sin(ph * 2.3);
-                    const w = 14 + 4 * Math.sin(ph * 1.9);
-                    fx.fillStyle(PAL.fire, 0.58 + 0.2 * Math.sin(ph * 3.1));
-                    fx.fillTriangle(fx0 - w, st.y + 8, fx0 + w, st.y + 8, fx0 + Math.sin(ph) * 5, st.y - h);
-                    fx.fillStyle(PAL.amberHot, 0.78);
-                    fx.fillTriangle(fx0 - w * 0.45, st.y + 8, fx0 + w * 0.45, st.y + 8, fx0 + Math.sin(ph) * 3, st.y - h * 0.55);
+                // porch lights
+                for (const pool of SUBURBS_CUL_DE_SAC.overworld.lightPools) {
+                    if (pool.kind === 'porch-light') {
+                        fx.fillStyle(PAL.amber, 0.12);
+                        fx.fillCircle(pool.x, pool.y, 26);
+                    }
                 }
-            }
+                // --- jet-fuel flames on un-cleared barrier stages only (flicker)
+                const activeStages = getActiveFireStages(this.fireBarrierState);
+                const clearedStages = getClearedFireStages(this.fireBarrierState);
+                const totalStages = this.fireBarrierState.stages.length || 3;
+                const remaining = remainingStages(this.fireBarrierState);
 
-            // ambient crash glow scaled by remaining fire stages
-            if (remaining > 0) {
-                const glow = 0.88 + 0.12 * Math.sin(time * 0.004);
-                fx.fillStyle(0xff7a2a, 0.05 * glow * (remaining / totalStages));
-                fx.fillCircle(CRASH_SITE.center.x, CRASH_SITE.center.y, 340);
-            }
-
-            // open exit beacon once all 3 fire stages are extinguished
-            if (isBarrierCleared(this.fireBarrierState)) {
-                const exitR = 74 + 6 * Math.sin(time * 0.006);
-                fx.lineStyle(3, PAL.amber, 0.72);
-                fx.strokeCircle(CRASH_SITE.exitCircle.x, CRASH_SITE.exitCircle.y, exitR);
-                fx.fillStyle(PAL.amber, 0.08);
-                fx.fillCircle(CRASH_SITE.exitCircle.x, CRASH_SITE.exitCircle.y, exitR);
-            }
-
-            // CO2 extinguish hiss ring + smoke plume burst
-            const nowMs = this._clock * 1000;
-            const activePlumes = stepSmokePlumes(this.smokePlumes, nowMs);
-            for (const plume of activePlumes) {
-                const { r, alpha } = smokePlumeProgress(plume, nowMs);
-                fx.lineStyle(3, 0xd9e4ec, 0.68 * alpha);
-                fx.strokeCircle(plume.x, plume.y, r);
-                fx.fillStyle(0xc8d2dc, 0.30 * alpha);
-                fx.fillCircle(plume.x - r * 0.25, plume.y - r * 0.12, r * 0.42);
-                fx.fillStyle(0x9aa4b2, 0.26 * alpha);
-                fx.fillCircle(plume.x + r * 0.24, plume.y - r * 0.18, r * 0.36);
-                fx.fillStyle(0xc8d2dc, 0.22 * alpha);
-                fx.fillCircle(plume.x, plume.y + r * 0.15, r * 0.34);
-            }
-
-            // switched-on starter flashlight amber beam breadcrumb beside H9 minivan
-            if (!isPickupTaken(this.pickupState, 'flashlight')) {
-                const fl = getPickupById('flashlight');
-                if (fl && fl.placement && fl.placement.scope === 'overworld') {
-                    const bx = fl.placement.x;
-                    const by = fl.placement.y;
-                    const beamAngle = 2.45; // WSW toward the entrance stem
-                    const beamHalf = 0.34;
-                    const beamLen = 148;
-                    const flFlick = 0.92 + 0.08 * Math.sin(time * 0.008);
-                    fx.fillStyle(PAL.amber, 0.13 * flFlick);
-                    fx.fillTriangle(
-                        bx,
-                        by,
-                        bx + Math.cos(beamAngle - beamHalf) * beamLen,
-                        by + Math.sin(beamAngle - beamHalf) * beamLen,
-                        bx + Math.cos(beamAngle + beamHalf) * beamLen,
-                        by + Math.sin(beamAngle + beamHalf) * beamLen
-                    );
-                    fx.fillStyle(PAL.amberHot, 0.85 * flFlick);
-                    fx.fillCircle(bx, by, 5);
+                for (const st of clearedStages) {
+                    fx.fillStyle(0x11151e, 0.45);
+                    fx.fillCircle(st.x, st.y, st.radius * 0.65);
+                    fx.lineStyle(2, 0x7d8796, 0.18);
+                    fx.strokeCircle(st.x, st.y, st.radius * 0.5);
                 }
+
+                for (const st of activeStages) {
+                    const pulse = 0.75 + 0.25 * Math.sin(time * 0.009 + st.index);
+                    fx.fillStyle(0xff7a2a, 0.16 * pulse);
+                    fx.fillCircle(st.x, st.y, st.radius);
+                    fx.fillStyle(0xffb347, 0.22 * pulse);
+                    fx.fillCircle(st.x, st.y, st.radius * 0.5);
+                    for (let j = -1; j <= 1; j++) {
+                        const fx0 = st.x + j * 30;
+                        const ph = time * 0.011 + st.index * 2.1 + (j + 1) * 1.4;
+                        const h = 24 + 16 * Math.abs(Math.sin(ph)) + 6 * Math.sin(ph * 2.3);
+                        const w = 14 + 4 * Math.sin(ph * 1.9);
+                        fx.fillStyle(PAL.fire, 0.58 + 0.2 * Math.sin(ph * 3.1));
+                        fx.fillTriangle(fx0 - w, st.y + 8, fx0 + w, st.y + 8, fx0 + Math.sin(ph) * 5, st.y - h);
+                        fx.fillStyle(PAL.amberHot, 0.78);
+                        fx.fillTriangle(fx0 - w * 0.45, st.y + 8, fx0 + w * 0.45, st.y + 8, fx0 + Math.sin(ph) * 3, st.y - h * 0.55);
+                    }
+                }
+
+                // ambient crash glow scaled by remaining fire stages
+                if (remaining > 0) {
+                    const glow = 0.88 + 0.12 * Math.sin(time * 0.004);
+                    fx.fillStyle(0xff7a2a, 0.05 * glow * (remaining / totalStages));
+                    fx.fillCircle(CRASH_SITE.center.x, CRASH_SITE.center.y, 340);
+                }
+
+                // open exit beacon once all 3 fire stages are extinguished
+                if (isBarrierCleared(this.fireBarrierState)) {
+                    const exitR = 74 + 6 * Math.sin(time * 0.006);
+                    fx.lineStyle(3, PAL.amber, 0.72);
+                    fx.strokeCircle(CRASH_SITE.exitCircle.x, CRASH_SITE.exitCircle.y, exitR);
+                    fx.fillStyle(PAL.amber, 0.08);
+                    fx.fillCircle(CRASH_SITE.exitCircle.x, CRASH_SITE.exitCircle.y, exitR);
+                }
+
+                // CO2 extinguish hiss ring + smoke plume burst
+                const activePlumes = stepSmokePlumes(this.smokePlumes, nowMs);
+                for (const plume of activePlumes) {
+                    const { r, alpha } = smokePlumeProgress(plume, nowMs);
+                    fx.lineStyle(3, 0xd9e4ec, 0.68 * alpha);
+                    fx.strokeCircle(plume.x, plume.y, r);
+                    fx.fillStyle(0xc8d2dc, 0.30 * alpha);
+                    fx.fillCircle(plume.x - r * 0.25, plume.y - r * 0.12, r * 0.42);
+                    fx.fillStyle(0x9aa4b2, 0.26 * alpha);
+                    fx.fillCircle(plume.x + r * 0.24, plume.y - r * 0.18, r * 0.36);
+                    fx.fillStyle(0xc8d2dc, 0.22 * alpha);
+                    fx.fillCircle(plume.x, plume.y + r * 0.15, r * 0.34);
+                }
+
+                // switched-on starter flashlight amber beam breadcrumb beside H9 minivan
+                if (!isPickupTaken(this.pickupState, 'flashlight')) {
+                    const fl = getPickupById('flashlight');
+                    if (fl && fl.placement && fl.placement.scope === 'overworld') {
+                        const bx = fl.placement.x;
+                        const by = fl.placement.y;
+                        const beamAngle = 2.45; // WSW toward the entrance stem
+                        const beamHalf = 0.34;
+                        const beamLen = 148;
+                        const flFlick = 0.92 + 0.08 * Math.sin(time * 0.008);
+                        fx.fillStyle(PAL.amber, 0.13 * flFlick);
+                        fx.fillTriangle(
+                            bx,
+                            by,
+                            bx + Math.cos(beamAngle - beamHalf) * beamLen,
+                            by + Math.sin(beamAngle - beamHalf) * beamLen,
+                            bx + Math.cos(beamAngle + beamHalf) * beamLen,
+                            by + Math.sin(beamAngle + beamHalf) * beamLen
+                        );
+                        fx.fillStyle(PAL.amberHot, 0.85 * flFlick);
+                        fx.fillCircle(bx, by, 5);
+                    }
+                }
+
+                // --- subtle non-gore ground marks + L01 walkers & proximity sound flags
+                this._drawDefeatedMarks(fx);
+                this._drawWalkersAndSoundFlags(fx, time, nowMs);
             }
 
-            // --- L01 placeholder walkers & proximity sound flags (15 Hz throttled fxGfx)
-            this._drawWalkersAndSoundFlags(fx, time);
+            // --- melee bat slash arc (overworld + indoors)
+            this._drawMeleeSlash(fx, nowMs);
         }
 
         // --- two-layer raycast vision cone (single 32-ray pass + pose cache; inner cone derived cheaply)
@@ -2291,7 +2385,6 @@ export class SuburbsScene extends Phaser.Scene {
 
         // --- expanding noise pulse rings (BREAK IN / FORCED DOOR / safe crack)
         // Hooks directly into the future enemy alert radius (pulse.radius px).
-        const nowMs = this._clock * 1000;
         const activePulses = stepNoisePulses(this.noisePulses, nowMs);
         const ng = this.noiseGfx;
         if (ng) {
@@ -2329,6 +2422,10 @@ export class SuburbsScene extends Phaser.Scene {
         }
 
         // --- player marker
+        if (isDamageFlashActive(this.combatState, nowMs)) {
+            pg.lineStyle(3, DUSK_VISION.CRIMSON, 0.85);
+            pg.strokeCircle(x, y, PLAYER_RADIUS + 7);
+        }
         pg.fillStyle(PAL.amber, 0.22);
         pg.fillCircle(x, y, 20);
         pg.fillStyle(0xf4e9d4, 1);
@@ -2337,6 +2434,52 @@ export class SuburbsScene extends Phaser.Scene {
         pg.fillCircle(x, y, PLAYER_RADIUS * 0.52);
         pg.lineStyle(3, 0xf4e9d4, 0.9);
         pg.lineBetween(x, y, x + Math.cos(this.aimAngle) * 18, y + Math.sin(this.aimAngle) * 18);
+    }
+
+    _drawDefeatedMarks(fx) {
+        if (!Array.isArray(this.defeatedMarks) || !this.defeatedMarks.length) return;
+        for (const m of this.defeatedMarks) {
+            const r = m.radius || 11;
+            fx.fillStyle(0x1b151a, 0.5);
+            fx.fillCircle(m.x, m.y, r * 0.85);
+            fx.fillStyle(0x6b262e, 0.32);
+            fx.fillCircle(m.x + 2, m.y + 1, r * 0.45);
+        }
+    }
+
+    _drawMeleeSlash(fx, nowMs) {
+        if (!this.combatState || !this.combatState.activeSlash) return;
+        const slash = this.combatState.activeSlash;
+        const prog = activeSlashProgress(slash, nowMs);
+        if (!prog) {
+            this.combatState.activeSlash = null;
+            return;
+        }
+        const alpha = prog.alpha;
+        const steps = 12;
+        const startA = slash.angle - slash.halfArcRad;
+        const spanA = slash.halfArcRad * 2;
+        const outerPts = [];
+        const innerPts = [];
+        for (let i = 0; i <= steps; i++) {
+            const a = startA + (spanA * i) / steps;
+            const c = Math.cos(a);
+            const s = Math.sin(a);
+            outerPts.push({ x: slash.x + c * slash.reachPx, y: slash.y + s * slash.reachPx });
+            innerPts.push({ x: slash.x + c * slash.reachPx * 0.68, y: slash.y + s * slash.reachPx * 0.68 });
+        }
+        fx.fillStyle(PAL.amber, 0.22 * alpha);
+        fx.fillPoints([{ x: slash.x, y: slash.y }, ...outerPts], true);
+        fx.lineStyle(4, PAL.amberHot, 0.92 * alpha);
+        fx.strokePoints(outerPts, false);
+        fx.lineStyle(2, PAL.amber, 0.55 * alpha);
+        fx.strokePoints(innerPts, false);
+        if (slash.hitCount > 0) {
+            const hx = slash.x + Math.cos(slash.angle) * (slash.reachPx * 0.72);
+            const hy = slash.y + Math.sin(slash.angle) * (slash.reachPx * 0.72);
+            fx.lineStyle(2, 0xf4e9d4, 0.78 * alpha);
+            fx.strokeCircle(hx, hy, 8 + 10 * prog.t);
+        }
     }
 
     _handleWalkerEvents(events, hasHeadset, timeMs) {
@@ -2372,7 +2515,7 @@ export class SuburbsScene extends Phaser.Scene {
         return this._soundFlagLabels[index];
     }
 
-    _drawWalkersAndSoundFlags(fx, time) {
+    _drawWalkersAndSoundFlags(fx, time, nowMs = 0) {
         if (!this.walkerState || !Array.isArray(this.walkerState.walkers)) {
             this._hideSoundFlagLabels();
             return;
@@ -2392,6 +2535,15 @@ export class SuburbsScene extends Phaser.Scene {
             const alpha = inCone ? 1.0 : 0.55;
             const cos = Math.cos(w.facing);
             const sin = Math.sin(w.facing);
+            const flashing = Number.isFinite(w.hitFlashUntilMs) && w.hitFlashUntilMs > nowMs;
+
+            if (flashing) {
+                fx.lineStyle(2.5, PAL.amberHot, 0.95);
+                fx.strokeCircle(w.x, w.y, w.radius + 5);
+            } else if (w.staggerTimer > 0) {
+                fx.lineStyle(2, PAL.amber, 0.72);
+                fx.strokeCircle(w.x, w.y, w.radius + 4);
+            }
 
             if (def.stance === 'onAllFours') {
                 // Prone elongated crawler silhouette along facing direction
@@ -2400,16 +2552,16 @@ export class SuburbsScene extends Phaser.Scene {
                 fx.fillStyle(0x0c1018, 0.85 * alpha);
                 fx.fillCircle(backX, backY, w.radius + 1);
                 fx.fillCircle(w.x + cos * 3, w.y + sin * 3, w.radius + 1.5);
-                fx.fillStyle(def.accentColor, alpha);
+                fx.fillStyle(flashing ? 0xf4e9d4 : def.accentColor, alpha);
                 fx.fillCircle(backX, backY, w.radius - 1);
-                fx.fillStyle(def.color, alpha);
+                fx.fillStyle(flashing ? 0xf4e9d4 : def.color, alpha);
                 fx.fillCircle(w.x + cos * 3, w.y + sin * 3, w.radius - 1);
             } else {
                 fx.fillStyle(0x0c1018, 0.9 * alpha);
                 fx.fillCircle(w.x, w.y, w.radius + 2);
-                fx.fillStyle(def.color, alpha);
+                fx.fillStyle(flashing ? 0xf4e9d4 : def.color, alpha);
                 fx.fillCircle(w.x, w.y, w.radius);
-                fx.fillStyle(def.accentColor, 0.85 * alpha);
+                fx.fillStyle(flashing ? PAL.amberHot : def.accentColor, 0.85 * alpha);
                 fx.fillCircle(w.x, w.y, w.radius * 0.52);
             }
 

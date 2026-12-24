@@ -24,11 +24,17 @@ export function createSuburbsHud(opts = {}) {
                 <span class="sh-kicker" data-ref="kicker">SUBURBS WALKTHROUGH · H1 SLICE</span>
                 <span class="sh-title" data-ref="title">SUBURBS CUL-DE-SAC</span>
                 <span class="sh-sub" data-ref="sub">OVERWORLD · START X</span>
+                <div class="sh-hp" data-ref="hp" hidden aria-label="Health">
+                    <span class="sh-hp-label">HP</span>
+                    <span class="sh-hp-pips" data-ref="hpPips"></span>
+                    <span class="sh-hp-val" data-ref="hpVal"></span>
+                </div>
             </div>
             <div class="sh-right">
                 <span class="sh-prompt" data-ref="prompt" aria-live="polite"></span>
             </div>
         </header>
+        <div class="sh-dmg" data-ref="dmg" aria-hidden="true"></div>
         <div class="sh-perf" data-ref="perf"></div>
         <div class="sh-toast" data-ref="toast" role="status" aria-live="polite"></div>
         <div class="sh-pause" data-ref="pause" hidden>
@@ -53,6 +59,17 @@ export function createSuburbsHud(opts = {}) {
                 </div>
             </div>
         </div>
+        <div class="sh-pause sh-dead" data-ref="dead" hidden>
+            <div class="sh-pause-card sh-dead-card">
+                <span class="sh-kicker sh-kicker--danger">LEVEL 01 · OVERRUN</span>
+                <h2>YOU DIED</h2>
+                <p>Overrun in the cul-de-sac. Start a fresh run from Start X.</p>
+                <div class="sh-pause-actions">
+                    <button type="button" class="sh-btn sh-btn--danger" data-ref="retry">RETRY</button>
+                    <button type="button" class="sh-btn" data-ref="deadMenu">MAIN MENU</button>
+                </div>
+            </div>
+        </div>
     `;
     mount.appendChild(el);
 
@@ -60,16 +77,24 @@ export function createSuburbsHud(opts = {}) {
         kicker: el.querySelector('[data-ref="kicker"]'),
         title: el.querySelector('[data-ref="title"]'),
         sub: el.querySelector('[data-ref="sub"]'),
+        hp: el.querySelector('[data-ref="hp"]'),
+        hpPips: el.querySelector('[data-ref="hpPips"]'),
+        hpVal: el.querySelector('[data-ref="hpVal"]'),
+        dmg: el.querySelector('[data-ref="dmg"]'),
         prompt: el.querySelector('[data-ref="prompt"]'),
         perf: el.querySelector('[data-ref="perf"]'),
         toast: el.querySelector('[data-ref="toast"]'),
         pause: el.querySelector('[data-ref="pause"]'),
         complete: el.querySelector('[data-ref="complete"]'),
+        dead: el.querySelector('[data-ref="dead"]'),
     };
 
     let _toastTimer = null;
     let _lastKey = '';
+    let _lastHealthKey = '';
+    let _damageFlash = false;
     let _completeVisible = false;
+    let _deadVisible = false;
 
     const onClick = (e) => {
         const btn = e.target.closest('[data-ref]');
@@ -88,6 +113,12 @@ export function createSuburbsHud(opts = {}) {
             else if (typeof opts.onMenu === 'function') opts.onMenu();
         } else if (ref === 'completeExplore') {
             if (typeof opts.onCompleteExplore === 'function') opts.onCompleteExplore();
+        } else if (ref === 'retry') {
+            if (typeof opts.onRetry === 'function') opts.onRetry();
+        } else if (ref === 'deadMenu') {
+            if (typeof opts.onDeadMenu === 'function') opts.onDeadMenu();
+            else if (typeof opts.onPauseMenu === 'function') opts.onPauseMenu();
+            else if (typeof opts.onMenu === 'function') opts.onMenu();
         }
     };
     el.addEventListener('click', onClick);
@@ -133,6 +164,48 @@ export function createSuburbsHud(opts = {}) {
         else refs.complete.setAttribute('hidden', '');
     }
 
+    function setHealth(state = {}) {
+        if (!refs.hp) return;
+        const show = !!state.visible;
+        const max = Math.max(0, Number(state.maxHp) || 0);
+        const cur = Math.max(0, Math.min(max, Number(state.hp) || 0));
+        const key = `${show ? 1 : 0}|${cur}|${max}`;
+        if (key === _lastHealthKey) return;
+        _lastHealthKey = key;
+
+        if (!show) {
+            refs.hp.setAttribute('hidden', '');
+            return;
+        }
+        refs.hp.removeAttribute('hidden');
+        const ratio = max > 0 ? cur / max : 0;
+        const tone = ratio <= 0.35 ? 'crit' : (ratio <= 0.65 ? 'hurt' : 'ok');
+        refs.hp.dataset.tone = tone;
+        if (refs.hpPips) {
+            let html = '';
+            for (let i = 0; i < max; i++) {
+                html += `<span class="sh-hp-pip${i < cur ? ' is-on' : ''}"></span>`;
+            }
+            refs.hpPips.innerHTML = html;
+        }
+        if (refs.hpVal) refs.hpVal.textContent = `${cur}/${max}`;
+    }
+
+    function setDamageFlash(active) {
+        const next = !!active;
+        if (!refs.dmg || next === _damageFlash) return;
+        _damageFlash = next;
+        refs.dmg.classList.toggle('is-on', next);
+    }
+
+    function setDead(show) {
+        const next = !!show;
+        if (!refs.dead || next === _deadVisible) return;
+        _deadVisible = next;
+        if (next) refs.dead.removeAttribute('hidden');
+        else refs.dead.setAttribute('hidden', '');
+    }
+
     function setPerf(text) {
         if (refs.perf && refs.perf.textContent !== text) {
             refs.perf.textContent = text || '';
@@ -145,6 +218,9 @@ export function createSuburbsHud(opts = {}) {
         toast,
         setPaused,
         setComplete,
+        setHealth,
+        setDamageFlash,
+        setDead,
         setPerf,
         destroy() {
             el.removeEventListener('click', onClick);

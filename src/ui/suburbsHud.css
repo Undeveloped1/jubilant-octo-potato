@@ -141,6 +141,98 @@
     color: var(--amber-strong);
 }
 
+.sh-btn--danger {
+    background: rgba(217, 75, 75, 0.22);
+    border-color: var(--danger);
+    color: #f4e9d4;
+}
+
+.sh-btn--danger:hover,
+.sh-btn--danger:focus-visible {
+    border-color: #ff6961;
+    color: #ffffff;
+}
+
+/* Progressive HP pip strip (hidden until player takes first damage) */
+.sh-hp {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 4px;
+    font-family: var(--font-mono);
+    font-size: 9px;
+    letter-spacing: 0.12em;
+    color: var(--muted);
+}
+
+.sh-hp[hidden] {
+    display: none;
+}
+
+.sh-hp-label {
+    color: #d8ccb4;
+    font-weight: 700;
+}
+
+.sh-hp-pips {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+}
+
+.sh-hp-pip {
+    width: 12px;
+    height: 7px;
+    border-radius: 2px;
+    border: 1px solid rgba(244, 233, 212, 0.22);
+    background: rgba(11, 13, 16, 0.72);
+}
+
+.sh-hp-pip.is-on {
+    background: var(--amber);
+    border-color: var(--amber-strong);
+}
+
+.sh-hp[data-tone="hurt"] .sh-hp-pip.is-on {
+    background: #d97a4b;
+    border-color: #ffb347;
+}
+
+.sh-hp[data-tone="crit"] .sh-hp-pip.is-on {
+    background: var(--danger);
+    border-color: #ff7f77;
+}
+
+.sh-hp-val {
+    color: #f4e9d4;
+    font-weight: 700;
+    margin-left: 2px;
+}
+
+/* Brief matte crimson edge flash on hit (no backdrop-filter blur) */
+.sh-dmg {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 955;
+    opacity: 0;
+    box-shadow: inset 0 0 88px rgba(158, 34, 52, 0.85);
+    background: rgba(158, 34, 52, 0.12);
+    transition: opacity 90ms ease-out;
+}
+
+.sh-dmg.is-on {
+    opacity: 1;
+}
+
+.sh-kicker--danger {
+    color: #ff6961;
+}
+
+.sh-dead-card {
+    border-color: rgba(217, 75, 75, 0.65);
+}
+
 /* Compact diagnostic FPS + renderer badge (bottom-left, non-interactive) */
 .sh-perf {
     position: fixed;

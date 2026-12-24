@@ -156,6 +156,7 @@ export function createWalker(spawn = {}, index = 0) {
         patrolStepIndex: index,
         lastHeardPulseKey: null,
         loseSightTimer: 0,
+        staggerTimer: 0,
         moving: false,
         active: true,
         zone: spawn.zone || null,
@@ -474,6 +475,12 @@ export function stepWalkers(state, dt, ctx = {}) {
         }
         w.active = true;
         activeCount++;
+
+        if (w.staggerTimer > 0) {
+            w.staggerTimer = Math.max(0, w.staggerTimer - stepDt);
+            w.moving = false;
+            continue;
+        }
 
         const def = getWalkerDef(w.type);
         const seesPlayer = !!(playerPos && canWalkerSeePoint(w, playerPos.x, playerPos.y, sightRects));
