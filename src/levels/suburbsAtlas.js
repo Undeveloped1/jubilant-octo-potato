@@ -17,8 +17,11 @@
  */
 
 import { CONTAINER_DEFS } from './roomArchetypes.js';
+import { CHARACTER_FRAMES, BODY_FRAMES } from './suburbsSprites.js';
 
 export const ATLAS_KEY = 'suburbs_atlas';
+export const CHARACTER_SHEET_KEY = 'suburbs_characters_sheet';
+export const CHARACTER_SHEET_PATH = 'assets/sprites/suburbs_characters.png';
 
 /* ------------------------------------------------------------------------- *
  * Palette helpers + 2D primitives (kept tiny + stub-friendly for node tests)
@@ -110,15 +113,25 @@ export const PICKUP_SPRITES = Object.freeze([
  * Frame definitions + deterministic shelf packing
  * ------------------------------------------------------------------------- */
 
+const CHAR_CELL = 96;
+const BODY_W = 128;
+const BODY_H = 96;
 const CONTAINER_CELL = 48;
 const PICKUP_CELL = 48;
 const DOOR_W = 64;
 const DOOR_H = 16;
-const ATLAS_WIDTH = 420;
+const ATLAS_WIDTH = 1024;
 const ATLAS_GAP = 4;
 
 function frameDefs() {
     const defs = [];
+    // S13b character & body frames come first so they match suburbs_characters.png 1:1.
+    for (const name of CHARACTER_FRAMES) {
+        defs.push({ name, w: CHAR_CELL, h: CHAR_CELL, kind: 'character', sprite: name });
+    }
+    for (const name of BODY_FRAMES) {
+        defs.push({ name, w: BODY_W, h: BODY_H, kind: 'body', sprite: name });
+    }
     for (const sprite of CONTAINER_SPRITES) {
         defs.push({ name: sprite, w: CONTAINER_CELL, h: CONTAINER_CELL, kind: 'container', sprite, state: 'unsearched' });
     }
@@ -527,11 +540,43 @@ function drawPickupFrame(ctx, frame) {
 }
 
 /* ------------------------------------------------------------------------- *
+ * Canvas2D fallback drawing — characters & bodies (stub-safe for node tests)
+ * Used only if the pre-rendered PNG sheet was not preloaded.
+ * ------------------------------------------------------------------------- */
+
+function drawCharacterFallbackFrame(ctx, frame) {
+    const cx = frame.w / 2;
+    const cy = frame.h / 2;
+    const isWalkerA = frame.name.startsWith('walker_a_');
+    const isWalkerB = frame.name.startsWith('walker_b_');
+    const isCrawler = frame.name.startsWith('crawler_');
+    const bodyFill = isWalkerA ? '#5c3b3a' : (isWalkerB ? '#344a4c' : (isCrawler ? '#3e4a59' : '#4d5b68'));
+    const headFill = (isWalkerA || isWalkerB || isCrawler) ? '#7f8f7a' : '#c9a282';
+    ctx.save();
+    ctx.translate(frame.x, frame.y);
+    fillRR(ctx, cx - 16, cy - 22, 32, 44, 12, bodyFill, '#0c1018', 2.5);
+    fillCircle(ctx, cx + 2, cy, 11, headFill, '#0c1018', 2.2);
+    strokeLine(ctx, cx + 10, cy, cx + 24, cy, '#f0e4cc', 2);
+    ctx.restore();
+}
+
+function drawBodyFallbackFrame(ctx, frame) {
+    const isCop = frame.name.startsWith('body_cop_');
+    const fill = isCop ? '#1e2d44' : '#6e3d35';
+    ctx.save();
+    ctx.translate(frame.x, frame.y);
+    fillRR(ctx, 22, 28, 68, 40, 12, fill, '#0c1018', 2.5);
+    fillCircle(ctx, 88, 48, 10, '#c2ad96', '#0c1018', 2.2);
+    strokeLine(ctx, 48, 30, 48, 66, '#0c1018', 2);
+    ctx.restore();
+}
+
+/* ------------------------------------------------------------------------- *
  * Canvas generation + Phaser texture registration
  * ------------------------------------------------------------------------- */
 
-/** Build the packed atlas offscreen Canvas (Canvas2D). */
-export function buildAtlasCanvas(doc) {
+/** Build the packed atlas offscreen Canvas (Canvas2D + optional pre-rendered sheet). */
+export function buildAtlasCanvas(doc, characterSheetImg = null) {
     const d = doc || (typeof document !== 'undefined' ? document : null);
     if (!d || typeof d.createElement !== 'function') return null;
     const canvas = d.createElement('canvas');
@@ -539,17 +584,32 @@ export function buildAtlasCanvas(doc) {
     canvas.height = ATLAS_LAYOUT.height;
     const ctx = canvas.getContext && canvas.getContext('2d');
     if (!ctx) return canvas;
+
+    const hasSheet = !!(characterSheetImg && typeof ctx.drawImage === 'function');
+    if (hasSheet) {
+        ctx.drawImage(characterSheetImg, 0, 0);
+    }
+
     for (const frame of ATLAS_FRAMES) {
-        if (frame.kind === 'door') drawDoorFrame(ctx, frame);
-        else if (frame.kind === 'pickup') drawPickupFrame(ctx, frame);
-        else drawContainerFrame(ctx, frame);
+        if (frame.kind === 'character') {
+            if (!hasSheet) drawCharacterFallbackFrame(ctx, frame);
+        } else if (frame.kind === 'body') {
+            if (!hasSheet) drawBodyFallbackFrame(ctx, frame);
+        } else if (frame.kind === 'door') {
+            drawDoorFrame(ctx, frame);
+        } else if (frame.kind === 'pickup') {
+            drawPickupFrame(ctx, frame);
+        } else {
+            drawContainerFrame(ctx, frame);
+        }
     }
     return canvas;
 }
 
 /**
  * Idempotently register the runtime atlas on a Phaser scene's TextureManager.
- * Returns the registered texture (with all named frames added).
+ * Composites the preloaded Pillow character sheet onto the single `suburbs_atlas`
+ * texture when available, keeping Layer 2/3 on ONE batched WebGL texture.
  */
 export function registerSuburbsAtlas(scene) {
     if (!scene || !scene.textures) return null;
@@ -559,17 +619,33 @@ export function registerSuburbsAtlas(scene) {
     const gameCanvas = scene.sys && scene.sys.game && scene.sys.game.canvas;
     const doc = (gameCanvas && gameCanvas.ownerDocument) || (typeof document !== 'undefined' ? document : null);
     if (!doc) return null;
-    const canvas = buildAtlasCanvas(doc);
+
+    let sheetImg = null;
+    const sheetLoaded = typeof scene.textures.exists === 'function' && scene.textures.exists(CHARACTER_SHEET_KEY);
+    if (sheetLoaded && typeof scene.textures.get === 'function') {
+        const sheetTex = scene.textures.get(CHARACTER_SHEET_KEY);
+        if (sheetTex && typeof sheetTex.getSourceImage === 'function') {
+            sheetImg = sheetTex.getSourceImage();
+        }
+    }
+
+    const canvas = buildAtlasCanvas(doc, sheetImg);
     if (!canvas || typeof scene.textures.addCanvas !== 'function') return null;
     const tex = scene.textures.addCanvas(ATLAS_KEY, canvas);
     if (tex && typeof tex.add === 'function') {
         for (const f of ATLAS_FRAMES) tex.add(f.name, 0, f.x, f.y, f.w, f.h);
+    }
+    // Free the temporary source texture so GPU VRAM holds only ONE suburbs_atlas.
+    if (sheetLoaded && sheetImg && typeof scene.textures.remove === 'function') {
+        try { scene.textures.remove(CHARACTER_SHEET_KEY); } catch (e) { /* ignore */ }
     }
     return tex;
 }
 
 export default {
     ATLAS_KEY,
+    CHARACTER_SHEET_KEY,
+    CHARACTER_SHEET_PATH,
     ATLAS_LAYOUT,
     ATLAS_FRAMES,
     ATLAS_FRAME_NAMES,

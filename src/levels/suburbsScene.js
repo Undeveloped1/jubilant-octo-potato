@@ -64,12 +64,25 @@ import {
 } from './roomArchetypes.js';
 import {
     ATLAS_KEY,
+    CHARACTER_SHEET_KEY,
+    CHARACTER_SHEET_PATH,
     registerSuburbsAtlas,
     containerFrameName,
     containerTint,
     doorFrameName,
     pickupFrameName,
 } from './suburbsAtlas.js';
+import {
+    SPRITE_DISPLAY_SIZE,
+    NEIGHBOR_BODY_PLACEMENT,
+    SPRITE_ANIM_TUNING,
+    walkerDisplaySize,
+    resolvePlayerFrame,
+    resolveWalkerFrame,
+    resolveWalkerDownFrame,
+    resolveNeighborBodyFrame,
+    resolveDeadCopFrame,
+} from './suburbsSprites.js';
 import {
     createPickupState,
     isPickupTaken,
@@ -211,6 +224,19 @@ export class SuburbsScene extends Phaser.Scene {
         super(SUBURBS_SCENE_KEY);
     }
 
+    preload() {
+        if (
+            this.load
+            && typeof this.load.image === 'function'
+            && (!this.textures || (
+                !(typeof this.textures.exists === 'function' && this.textures.exists(ATLAS_KEY))
+                && !(typeof this.textures.exists === 'function' && this.textures.exists(CHARACTER_SHEET_KEY))
+            ))
+        ) {
+            this.load.image(CHARACTER_SHEET_KEY, CHARACTER_SHEET_PATH);
+        }
+    }
+
     create() {
         this.cameras.main.setBackgroundColor('#141b29');
 
@@ -254,28 +280,73 @@ export class SuburbsScene extends Phaser.Scene {
         this.defeatedMarks = [];
         this._soundFlagLabels = [];
         this._lastAcousticToastMs = -9999;
+        this._playerMoving = false;
+        this._playerAiming = false;
+        this._playerWalkSec = 0;
+        this._lastPlayerFrame = '';
+        this._lastDeadCopFrame = '';
+        this._lastNeighborFrame = '';
 
         /* ---------- render layers ---------- */
         this.worldGfx = this.add.graphics().setDepth(0);
         this.overworldRT = null;
         this._interiorRTCache = new Map();
         this._activeInteriorRT = null;
-        // Layer 2: interactive containers + one-way door panels + ground pickups from ONE atlas texture.
+        // Layer 1.5: defeated walker corpse sprites (_down frames, depth 1).
+        this._downWalkerLayer = this.add.container(0, 0).setDepth(1);
+        this._downWalkerSprites = [];
+        // Layer 2: interactive containers + one-way door panels + ground pickups + bodies from ONE atlas texture.
         this._propLayer = this.add.container(0, 0).setDepth(2);
         this._containerSprites = new Map();
         this._doorSprites = new Map();
         this._pickupLayer = this.add.container(0, 0).setDepth(2);
         this._pickupPool = [];
         this._activePickupSprites = new Map();
+        this._bodyLayer = this.add.container(0, 0).setDepth(2);
         this.labelLayer = this.add.container(0, 0).setDepth(3);
+        // Layer 3: pooled living walker sprites from ONE atlas texture (depth 6).
+        this._walkerLayer = this.add.container(0, 0).setDepth(6);
+        this._walkerPool = [];
+        this._walkerSprites = new Map();
         this.overlayGfx = this.add.graphics().setDepth(10);
         this.fxGfx = this.add.graphics().setDepth(11);
         this.noiseGfx = this.add.graphics().setDepth(11);
         this.visionGfx = this.add.graphics().setDepth(12);
         this.playerGfx = this.add.graphics().setDepth(13);
 
-        // Runtime packed Sprite Atlas (suburbs_atlas) — Canvas2D → Phaser texture.
+        // Runtime packed Sprite Atlas (suburbs_atlas) — composites preloaded character sheet + Canvas2D props.
         registerSuburbsAtlas(this);
+
+        // Layer 2 static body sprites (H9 fallen neighbor + south crash strip dead officer).
+        this._deadCopSprite = this.add.image(
+            this.deadCopBody.x,
+            this.deadCopBody.y,
+            ATLAS_KEY,
+            resolveDeadCopFrame(this.deadCopBody)
+        ).setOrigin(0.5, 0.5)
+            .setDisplaySize(SPRITE_DISPLAY_SIZE.body_cop.w, SPRITE_DISPLAY_SIZE.body_cop.h)
+            .setRotation(this.deadCopBody.facing || 0);
+        this._lastDeadCopFrame = resolveDeadCopFrame(this.deadCopBody);
+        this._bodyLayer.add(this._deadCopSprite);
+
+        this._neighborBodySprite = this.add.image(
+            NEIGHBOR_BODY_PLACEMENT.x,
+            NEIGHBOR_BODY_PLACEMENT.y,
+            ATLAS_KEY,
+            resolveNeighborBodyFrame(this.pickupState)
+        ).setOrigin(0.5, 0.5)
+            .setDisplaySize(SPRITE_DISPLAY_SIZE.body_neighbor.w, SPRITE_DISPLAY_SIZE.body_neighbor.h)
+            .setRotation(NEIGHBOR_BODY_PLACEMENT.facing || 0);
+        this._lastNeighborFrame = resolveNeighborBodyFrame(this.pickupState);
+        this._bodyLayer.add(this._neighborBodySprite);
+
+        // Player survivor sprite (96×96 → 48×48 world px, native +X facing, pivot 0.5/0.5).
+        this._playerSprite = this.add.image(this.pos.x, this.pos.y, ATLAS_KEY, 'player_unarmed_idle')
+            .setOrigin(0.5, 0.5)
+            .setDisplaySize(SPRITE_DISPLAY_SIZE.player.w, SPRITE_DISPLAY_SIZE.player.h)
+            .setRotation(this.aimAngle)
+            .setDepth(13);
+        this._lastPlayerFrame = 'player_unarmed_idle';
 
         /* ---------- HUD ---------- */
         this.hud = createSuburbsHud({
@@ -312,7 +383,10 @@ export class SuburbsScene extends Phaser.Scene {
                         }
                     }
                 }
-                if (container === this.deadCopBody) this._lastFxDrawMs = -999;
+                if (container === this.deadCopBody) {
+                    this._lastFxDrawMs = -999;
+                    this._syncBodySprites();
+                }
                 this._refreshContainerSprite(container);
                 this._updateHud();
             },
@@ -324,7 +398,10 @@ export class SuburbsScene extends Phaser.Scene {
                     const res = this._onLootItemTaken(it, it.qty || 1);
                     if (res && res.equippedNow) equippedNow = true;
                 }
-                if (container === this.deadCopBody) this._lastFxDrawMs = -999;
+                if (container === this.deadCopBody) {
+                    this._lastFxDrawMs = -999;
+                    this._syncBodySprites();
+                }
                 this._refreshContainerSprite(container);
                 if (this.hud) {
                     if (equippedNow && container === this.deadCopBody) {
@@ -394,6 +471,30 @@ export class SuburbsScene extends Phaser.Scene {
             this._pickupLayer.destroy();
             this._pickupLayer = null;
         }
+        if (this._bodyLayer) {
+            this._bodyLayer.removeAll(true);
+            this._bodyLayer.destroy();
+            this._bodyLayer = null;
+        }
+        if (this._walkerLayer) {
+            this._walkerLayer.removeAll(true);
+            this._walkerLayer.destroy();
+            this._walkerLayer = null;
+        }
+        if (this._downWalkerLayer) {
+            this._downWalkerLayer.removeAll(true);
+            this._downWalkerLayer.destroy();
+            this._downWalkerLayer = null;
+        }
+        if (this._playerSprite) {
+            this._playerSprite.destroy();
+            this._playerSprite = null;
+        }
+        this._deadCopSprite = null;
+        this._neighborBodySprite = null;
+        this._walkerPool = [];
+        this._walkerSprites && this._walkerSprites.clear();
+        this._downWalkerSprites = [];
         this._pickupPool = [];
         this._activePickupSprites && this._activePickupSprites.clear();
         this._containerSprites && this._containerSprites.clear();
@@ -528,7 +629,10 @@ export class SuburbsScene extends Phaser.Scene {
 
         // --- Movement (keyboard / left stick) ---
         const moving = Math.abs(frame.moveX) > 0.01 || Math.abs(frame.moveY) > 0.01;
+        this._playerMoving = moving;
+        this._playerAiming = !!frame.isAiming;
         if (moving) {
+            this._playerWalkSec += dt;
             const speed = this.mode === 'overworld'
                 ? WALKTHROUGH_TUNING.overworldSpeed
                 : WALKTHROUGH_TUNING.interiorSpeed;
@@ -539,6 +643,8 @@ export class SuburbsScene extends Phaser.Scene {
                 : moveOnFloor(this.geom, this.pos.x, this.pos.y, dx, dy, PLAYER_RADIUS);
             this.pos.x = next.x;
             this.pos.y = next.y;
+        } else {
+            this._playerWalkSec = 0;
         }
 
         // --- Aim (right stick / mouse): only adopt when actively aiming ---
@@ -901,8 +1007,7 @@ export class SuburbsScene extends Phaser.Scene {
         if (!res.fired) return;
         this._lastFxDrawMs = -999;
         if (res.killed && res.hit) {
-            this.defeatedMarks.push({ x: res.hit.x, y: res.hit.y, radius: res.hit.radius || 11 });
-            if (this.defeatedMarks.length > 16) this.defeatedMarks.shift();
+            this._recordDefeatedWalker(res.hit, this.aimAngle);
         }
     }
 
@@ -921,9 +1026,30 @@ export class SuburbsScene extends Phaser.Scene {
         if (!res.swung) return;
         this._lastFxDrawMs = -999;
         for (const k of res.kills) {
-            this.defeatedMarks.push({ x: k.x, y: k.y, radius: k.radius || 11 });
-            if (this.defeatedMarks.length > 16) this.defeatedMarks.shift();
+            this._recordDefeatedWalker(k, this.aimAngle);
         }
+    }
+
+    _recordDefeatedWalker(kill, facingAngle = 0) {
+        if (!kill) return;
+        this.defeatedMarks.push({ x: kill.x, y: kill.y, radius: kill.radius || 11 });
+        if (this.defeatedMarks.length > SPRITE_ANIM_TUNING.maxDownSprites) this.defeatedMarks.shift();
+        if (!this._downWalkerLayer) return;
+        const frame = resolveWalkerDownFrame(kill.walkerType);
+        const sz = walkerDisplaySize(kill.walkerType);
+        let spr;
+        if (this._downWalkerSprites.length >= SPRITE_ANIM_TUNING.maxDownSprites) {
+            spr = this._downWalkerSprites.shift();
+            spr.setPosition(kill.x, kill.y);
+            spr.setFrame(frame);
+        } else {
+            spr = this.add.image(kill.x, kill.y, ATLAS_KEY, frame).setOrigin(0.5, 0.5);
+            this._downWalkerLayer.add(spr);
+        }
+        spr.setDisplaySize(sz.w, sz.h);
+        spr.setRotation(Number.isFinite(facingAngle) ? facingAngle : 0);
+        spr.setVisible(this.mode === 'overworld');
+        this._downWalkerSprites.push(spr);
     }
 
     _setDead(show) {
@@ -1039,8 +1165,10 @@ export class SuburbsScene extends Phaser.Scene {
             spr.setActive(false);
             this._activePickupSprites.delete(pickup.id);
         }
-        // Force FX layer refresh so the H9 flashlight beam turns off immediately.
+        // Force FX layer refresh so the H9 flashlight beam turns off immediately
+        // and swap body_neighbor_unlooted -> _looted once both pickups are taken.
         this._lastFxDrawMs = -999;
+        this._syncBodySprites();
         this._syncHudLoadout();
         if (this.hud) this.hud.toast(`PICKED UP · ${String(pickup.label).toUpperCase()}`, 'info');
         this._lastPrompt = '';
@@ -1435,6 +1563,10 @@ export class SuburbsScene extends Phaser.Scene {
 
         // --- Layer 2 pooled overworld ground pickups (daypack + flashlight by H9 minivan)
         this._syncPickupSprites();
+        if (this._bodyLayer) this._bodyLayer.setVisible(true);
+        if (this._downWalkerLayer) this._downWalkerLayer.setVisible(true);
+        if (this._walkerLayer) this._walkerLayer.setVisible(true);
+        this._syncBodySprites();
 
         // --- twilight dusk overlay (static, above world art)
         const og = this.overlayGfx;
@@ -2345,6 +2477,9 @@ export class SuburbsScene extends Phaser.Scene {
         // ---- Layer 2: interactive containers + one-way door panels + ground pickups from the atlas
         this._buildInteriorProps(pop);
         this._syncPickupSprites();
+        if (this._bodyLayer) this._bodyLayer.setVisible(false);
+        if (this._downWalkerLayer) this._downWalkerLayer.setVisible(false);
+        if (this._walkerLayer) this._walkerLayer.setVisible(false);
 
         // ---- dusk overlay
         const og = this.overlayGfx;
@@ -2567,67 +2702,130 @@ export class SuburbsScene extends Phaser.Scene {
             vg.strokeCircle(px, py, pulse + 6);
         }
 
-        // --- player marker
-        if (isDamageFlashActive(this.combatState, nowMs)) {
-            pg.lineStyle(3, DUSK_VISION.CRIMSON, 0.85);
-            pg.strokeCircle(x, y, PLAYER_RADIUS + 7);
+        // --- player sprite (96×96 → 48×48 world px, native +X facing, pivot 0.5/0.5)
+        const damageFlashing = isDamageFlashActive(this.combatState, nowMs);
+        if (damageFlashing) {
+            pg.lineStyle(2.5, DUSK_VISION.CRIMSON, 0.72);
+            pg.strokeCircle(x, y, PLAYER_RADIUS + 14);
         }
-        pg.fillStyle(PAL.amber, 0.22);
-        pg.fillCircle(x, y, 20);
-        pg.fillStyle(0xf4e9d4, 1);
-        pg.fillCircle(x, y, PLAYER_RADIUS);
-        pg.fillStyle(PAL.amber, 1);
-        pg.fillCircle(x, y, PLAYER_RADIUS * 0.52);
-        pg.lineStyle(3, 0xf4e9d4, 0.9);
-        pg.lineBetween(x, y, x + Math.cos(this.aimAngle) * 18, y + Math.sin(this.aimAngle) * 18);
+        if (this._playerSprite) {
+            const pFrame = resolvePlayerFrame({
+                loadout: hudLoadout(this.pickupState),
+                moving: this._playerMoving,
+                walkPhaseSec: this._playerWalkSec,
+                isAiming: this._playerAiming,
+                nowMs,
+                combatState: this.combatState,
+                firearmState: this.firearmState,
+            });
+            this._playerSprite.setPosition(x, y);
+            this._playerSprite.setRotation(this.aimAngle);
+            if (pFrame !== this._lastPlayerFrame) {
+                this._playerSprite.setFrame(pFrame);
+                this._lastPlayerFrame = pFrame;
+            }
+            if (typeof this._playerSprite.setTint === 'function') {
+                if (damageFlashing) this._playerSprite.setTint(0xffc0b8);
+                else if (typeof this._playerSprite.clearTint === 'function') this._playerSprite.clearTint();
+                else this._playerSprite.setTint(0xffffff);
+            }
+        }
+
+        // --- smooth 60fps pooled walker sprites (hidden outside overworld / camera cull)
+        this._syncWalkerSprites(nowMs);
     }
 
-    _drawDeadCopBody(fx, time) {
-        const body = this.deadCopBody;
-        if (!body) return;
-        const x = body.x;
-        const y = body.y;
-        const cos = Math.cos(body.facing || 0);
-        const sin = Math.sin(body.facing || 0);
-        const px = -sin;
-        const py = cos;
-        const looted = isDeadCopLooted(body);
-        const alpha = looted ? 0.55 : 0.92;
-
-        // Ground shadow
-        fx.fillStyle(0x0c1018, 0.55 * alpha);
-        fx.fillEllipse(x, y + 3, 38, 18);
-
-        // Prone navy uniform legs + torso
-        fx.fillStyle(0x26344a, alpha);
-        fx.fillCircle(x - cos * 11, y - sin * 11, 7);
-        fx.fillCircle(x - cos * 3, y - sin * 3, 8.5);
-        fx.fillStyle(0x1f2b3d, alpha);
-        fx.fillCircle(x + cos * 5, y + sin * 5, 8);
-
-        // Shoulders/arms tint
-        fx.fillStyle(0x324561, alpha);
-        fx.fillCircle(x + cos * 4 + px * 6, y + sin * 4 + py * 6, 4.5);
-        fx.fillCircle(x + cos * 4 - px * 6, y + sin * 4 - py * 6, 4.5);
-
-        // Pale head + dark hair/collar
-        fx.fillStyle(0xc8bfa8, alpha);
-        fx.fillCircle(x + cos * 13, y + sin * 13, 5.5);
-
-        // Subtle badge glint on chest
-        fx.fillStyle(PAL.amber, 0.85 * alpha);
-        fx.fillCircle(x + cos * 6 + px * 2.5, y + sin * 6 + py * 2.5, 1.8);
-
-        // Gentle pulsing amber holster glint while still carrying pistol/ammo
-        if (!looted) {
-            const pulse = 0.65 + 0.35 * Math.sin(time * 0.006);
-            fx.fillStyle(PAL.amberHot, 0.22 * pulse);
-            fx.fillCircle(x - cos * 2 - px * 7, y - sin * 2 - py * 7, 11);
-            fx.lineStyle(1.5, PAL.amber, 0.72 * pulse);
-            fx.strokeCircle(x, y, 22 + 3 * pulse);
-            fx.fillStyle(PAL.amberHot, 0.92);
-            fx.fillCircle(x - cos * 2 - px * 7, y - sin * 2 - py * 7, 3);
+    _syncBodySprites() {
+        if (this._deadCopSprite && this.deadCopBody) {
+            const copFrame = resolveDeadCopFrame(this.deadCopBody);
+            if (copFrame !== this._lastDeadCopFrame) {
+                this._deadCopSprite.setFrame(copFrame);
+                this._lastDeadCopFrame = copFrame;
+            }
         }
+        if (this._neighborBodySprite) {
+            const neighFrame = resolveNeighborBodyFrame(this.pickupState);
+            if (neighFrame !== this._lastNeighborFrame) {
+                this._neighborBodySprite.setFrame(neighFrame);
+                this._lastNeighborFrame = neighFrame;
+            }
+        }
+    }
+
+    _syncWalkerSprites(nowMs = 0) {
+        if (!this._walkerLayer || !this._walkerSprites) return;
+        if (this.mode !== 'overworld' || !this.walkerState || !Array.isArray(this.walkerState.walkers)) {
+            for (const spr of this._walkerPool) {
+                spr.setVisible(false);
+                spr.setActive(false);
+            }
+            this._walkerSprites.clear();
+            return;
+        }
+
+        const px = this.pos.x;
+        const py = this.pos.y;
+        const sightRects = this.overworldGeom.sightRects;
+        const coneRange = WALKTHROUGH_TUNING.overworldConeRange;
+        const coneHalf = WALKTHROUGH_TUNING.overworldConeHalfAngle;
+        const aliveIds = new Set();
+
+        for (const w of this.walkerState.walkers) {
+            if (!w || !w.active || w.dead) continue;
+            aliveIds.add(w.id);
+
+            const dist = Math.hypot(w.x - px, w.y - py);
+            const inCone = dist <= DUSK_VISION.CLOSE_VISIBLE_RADIUS
+                || isPointInVision(w.x, w.y, px, py, this.aimAngle, coneHalf, coneRange, sightRects);
+            const alpha = inCone ? 1.0 : 0.55;
+            const frame = resolveWalkerFrame(w, {
+                nowMs,
+                playerPos: this.pos,
+                animTimeSec: this._clock,
+            });
+            const sz = walkerDisplaySize(w.type);
+            const flashing = Number.isFinite(w.hitFlashUntilMs) && w.hitFlashUntilMs > nowMs;
+
+            let spr = this._walkerSprites.get(w.id);
+            if (!spr) {
+                spr = this._walkerPool.find((s) => !s.active);
+                if (!spr) {
+                    spr = this.add.image(w.x, w.y, ATLAS_KEY, frame).setOrigin(0.5, 0.5);
+                    this._walkerPool.push(spr);
+                    this._walkerLayer.add(spr);
+                }
+                spr._lastFrameName = '';
+                this._walkerSprites.set(w.id, spr);
+            }
+            spr.setPosition(w.x, w.y);
+            spr.setRotation(w.facing);
+            spr.setDisplaySize(sz.w, sz.h);
+            spr.setAlpha(alpha);
+            if (spr._lastFrameName !== frame) {
+                spr.setFrame(frame);
+                spr._lastFrameName = frame;
+            }
+            if (typeof spr.setTint === 'function') {
+                if (flashing) spr.setTint(0xf4e9d4);
+                else if (typeof spr.clearTint === 'function') spr.clearTint();
+                else spr.setTint(0xffffff);
+            }
+            spr.setVisible(true);
+            spr.setActive(true);
+        }
+
+        for (const [id, spr] of this._walkerSprites.entries()) {
+            if (!aliveIds.has(id)) {
+                spr.setVisible(false);
+                spr.setActive(false);
+                this._walkerSprites.delete(id);
+            }
+        }
+    }
+
+    _drawDeadCopBody(_fx, _time) {
+        // Layer 2 atlas sprites replace the old placeholder circles & glow rings (S13b).
+        this._syncBodySprites();
     }
 
     _drawFirearmTracer(fx, nowMs) {
@@ -2746,63 +2944,27 @@ export class SuburbsScene extends Phaser.Scene {
 
         for (const w of this.walkerState.walkers) {
             if (!w || !w.active) continue;
-            const def = getWalkerDef(w.type);
-            const dist = Math.hypot(w.x - px, w.y - py);
-            const inCone = dist <= DUSK_VISION.CLOSE_VISIBLE_RADIUS
-                || isPointInVision(w.x, w.y, px, py, this.aimAngle, coneHalf, coneRange, sightRects);
-            const alpha = inCone ? 1.0 : 0.55;
-            const cos = Math.cos(w.facing);
-            const sin = Math.sin(w.facing);
             const flashing = Number.isFinite(w.hitFlashUntilMs) && w.hitFlashUntilMs > nowMs;
 
             if (flashing) {
-                fx.lineStyle(2.5, PAL.amberHot, 0.95);
-                fx.strokeCircle(w.x, w.y, w.radius + 5);
+                fx.lineStyle(2, PAL.amberHot, 0.88);
+                fx.strokeCircle(w.x, w.y, w.radius + 9);
             } else if (w.staggerTimer > 0) {
-                fx.lineStyle(2, PAL.amber, 0.72);
-                fx.strokeCircle(w.x, w.y, w.radius + 4);
+                fx.lineStyle(1.5, PAL.amber, 0.65);
+                fx.strokeCircle(w.x, w.y, w.radius + 8);
             }
 
-            if (def.stance === 'onAllFours') {
-                // Prone elongated crawler silhouette along facing direction
-                const backX = w.x - cos * 8;
-                const backY = w.y - sin * 8;
-                fx.fillStyle(0x0c1018, 0.85 * alpha);
-                fx.fillCircle(backX, backY, w.radius + 1);
-                fx.fillCircle(w.x + cos * 3, w.y + sin * 3, w.radius + 1.5);
-                fx.fillStyle(flashing ? 0xf4e9d4 : def.accentColor, alpha);
-                fx.fillCircle(backX, backY, w.radius - 1);
-                fx.fillStyle(flashing ? 0xf4e9d4 : def.color, alpha);
-                fx.fillCircle(w.x + cos * 3, w.y + sin * 3, w.radius - 1);
-            } else {
-                fx.fillStyle(0x0c1018, 0.9 * alpha);
-                fx.fillCircle(w.x, w.y, w.radius + 2);
-                fx.fillStyle(flashing ? 0xf4e9d4 : def.color, alpha);
-                fx.fillCircle(w.x, w.y, w.radius);
-                fx.fillStyle(flashing ? PAL.amberHot : def.accentColor, 0.85 * alpha);
-                fx.fillCircle(w.x, w.y, w.radius * 0.52);
-            }
-
-            // Facing tick mark
-            fx.lineStyle(2.5, 0xf0e4cc, 0.92 * alpha);
-            fx.lineBetween(
-                w.x + cos * (w.radius * 0.45),
-                w.y + sin * (w.radius * 0.45),
-                w.x + cos * (w.radius + 7),
-                w.y + sin * (w.radius + 7)
-            );
-
-            // State alert pip
+            // State alert pip above sprite (walker body renders via pooled Layer 3 suburbs_atlas sprite)
             if (w.state === WALKER_STATES.CHASE) {
-                const pipY = w.y - w.radius - 9;
+                const pipY = w.y - w.radius - 15;
                 fx.fillStyle(DUSK_VISION.CRIMSON, 0.35);
-                fx.fillCircle(w.x, pipY, 7);
+                fx.fillCircle(w.x, pipY, 6);
                 fx.fillStyle(DUSK_VISION.CRIMSON, 0.95);
-                fx.fillCircle(w.x, pipY, 4);
-            } else if (w.state === WALKER_STATES.ALERT || w.state === WALKER_STATES.INVESTIGATE) {
-                const pipY = w.y - w.radius - 9;
-                fx.fillStyle(DUSK_VISION.AMBER, 0.95);
                 fx.fillCircle(w.x, pipY, 3.5);
+            } else if (w.state === WALKER_STATES.ALERT || w.state === WALKER_STATES.INVESTIGATE) {
+                const pipY = w.y - w.radius - 15;
+                fx.fillStyle(DUSK_VISION.AMBER, 0.95);
+                fx.fillCircle(w.x, pipY, 3.2);
             }
         }
 
